@@ -20,9 +20,23 @@ if ! "$PYTHON" -c 'import flask, waitress' >/dev/null 2>&1; then
     echo "Bitte ggf. separat installieren: sudo apt install python3-flask python3-waitress"
     exit 1
 fi
-# Avoid taking over an unrelated service/port. Existing ffndf service allows an update.
-if ! systemctl cat "$SERVICE" >/dev/null 2>&1; then
-    if ! "$PYTHON" -c 'import socket; s=socket.socket();s.bind(("127.0.0.1",8081));s.close()'; then echo "Port 8081 ist belegt; bitte vor Installation klären.";exit 1;fi
+# Existing root-owned unit may initially have mode 0600. Read it with sudo;
+# verify its service identity before treating occupied port 8081 as our own.
+sudo -v
+if sudo systemctl cat "$SERVICE" >/dev/null 2>&1; then
+    unit_dir="$(sudo systemctl show "$SERVICE" --property=WorkingDirectory --value)"
+    unit_user="$(sudo systemctl show "$SERVICE" --property=User --value)"
+    if [[ "$unit_dir" != "$APP" || "$unit_user" != "$USER_NAME" ]]; then
+        echo "Ein fremder Dienst namens $SERVICE existiert. Installation sicherheitshalber abgebrochen."
+        exit 1
+    fi
+    echo "Bestehender FFNDf-Dienst erkannt – Update wird vorbereitet."
+else
+    if sudo test -e /etc/systemd/system/ffndf.service; then
+        echo "FFNDf-Dienstdatei kann nicht gelesen werden; bitte systemd prüfen."
+        exit 1
+    fi
+    if ! "$PYTHON" -c 'import socket; s=socket.socket();s.bind(("127.0.0.1",8081));s.close()'; then echo "Port 8081 ist durch einen anderen Dienst belegt; Installation abgebrochen.";exit 1;fi
 fi
 mkdir -p "$APP/data" "$APP/backups"
 chmod 700 "$APP" "$APP/data" "$APP/backups"
@@ -93,12 +107,14 @@ RandomizedDelaySec=15min
 [Install]
 WantedBy=timers.target
 UNIT
+# Systemd unit files contain no passwords; credentials stay in the private .env.
+sudo chmod 644 /etc/systemd/system/ffndf.service /etc/systemd/system/ffndf-backup.service /etc/systemd/system/ffndf-backup.timer
 sudo systemctl daemon-reload
 sudo systemctl enable ffndf.service ffndf-backup.timer
 sudo systemctl restart ffndf.service
 sudo systemctl start ffndf-backup.timer
 for i in {1..20}; do
-    if "$PYTHON" -c 'import urllib.request,json; d=json.load(urllib.request.urlopen("http://127.0.0.1:8081/health",timeout=1));assert d["ok"] and d["version"]=="2.0.2"' 2>/dev/null;then
+    if "$PYTHON" -c 'import urllib.request,json; d=json.load(urllib.request.urlopen("http://127.0.0.1:8081/health",timeout=1));assert d["ok"] and d["version"]=="2.0.3"' 2>/dev/null;then
         echo "FFNDf läuft auf 127.0.0.1:8081."
         echo "Für HTTPS: zuerst sudo tailscale serve status prüfen. Nur wenn 8443 frei ist:"
         echo "sudo tailscale serve --bg --https=8443 http://127.0.0.1:8081"

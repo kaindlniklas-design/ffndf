@@ -1,0 +1,9 @@
+{
+  "version": "2.0.2",
+  "released_at": "2026-12-28",
+  "history": [
+    {"version":"2.0.2","date":"2026-12-28","changes":["System & Updates in den Einstellungen: installierte Version, Updateprüfung und Versionshistorie.","GitHub-Update-Kanal für den Raspberry Pi; Installationsbefehl zum Kopieren.","Vor Updates automatische Sicherung der vorhandenen Datenbank."]},
+    {"version":"2.0.1","date":"2026-12-28","changes":["Mobile Breiten von Navigation, Kopfzeile, Karten und Formularen korrigiert.","Horizontales Scrollen auf breite Tabellen beschränkt."]},
+    {"version":"2.0.0","date":"2026-12-28","changes":["Eigenständige Raspberry-Pi-App mit SQLite, Login und täglicher Datensicherung.","Sponsoring, Geld- und Sachspenden und gemeinsame Jahresübersicht.","Rechnungen, Teilzahlungen, Werbeleistungs-Checkliste und offene Aufgaben."]}
+  ]
+}

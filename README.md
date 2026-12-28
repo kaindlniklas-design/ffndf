@@ -1,0 +1,96 @@
+# FF Niederndorf – Sponsoring & Spenden, Version 2.0.2
+
+Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
+Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
+aus der bestehenden ffndf-App übernommen. Beträge und Werbeleistungen lassen sich im Eintrag anpassen.
+
+## Enthalten
+
+- Jahresübersicht: zugesagte Beträge, tatsächliche Geldeingänge, offene Beträge.
+- Sponsoren: Kontaktdaten, Paket, Status, Teilzahlungen (kumuliert), letzte Zahlung, Fälligkeit, Werbeleistungs-Checkliste, Notizen.
+- Spenden: Geldspenden (auch Teilzahlungen) und Sachspenden mit getrenntem Schätzwert, anonyme Spenden, Zweck, Zahlung/Gegenstand, Dankstatus.
+- Offene Aufgaben: Zahlungszusagen, Leistungen, Spendenzusagen, ausstehender Dank.
+- Druckbare Rechnungen und Zahlungs-/Empfangsbestätigungen, Jahresübersicht sowie CSV-Export.
+- Jahresübernahme der Sponsor-Stammdaten ohne Zahlungs- oder Rechnungshistorie.
+- Geschützter Login mit Einrichtungscode, maximal zwei Konten wie bisher, Admin-Einstellungen.
+- SQLite-Datenbank, tägliche lokale Datensicherung (30 Tage), eigener systemd-Dienst.
+
+## Installation (Raspberry Pi OS / Debian, systemd)
+
+1. Dieses ZIP auf dem Pi unter einem neuen Verzeichnis entpacken.
+2. Als Benutzer kaindl per SSH in das entpackte Verzeichnis wechseln und `bash install.sh` ausführen.
+   Das Skript benötigt sudo nur für systemd, nicht für die App-Daten.
+   Es setzt systemweit verfügbares Flask und Waitress voraus. Die vorhandene
+   LagerPilot-/Mein-Zuhause-Installation wird nicht geändert.
+3. Der Dienst verwendet ausschließlich 127.0.0.1:8081 und sichere HTTPS-Cookies.
+   Vor Einrichtung des externen Zugangs die bestehende Konfiguration prüfen:
+   `sudo tailscale serve status`. Ist 8443 unbenutzt, lässt sich die App im
+   Tailnet separat bereitstellen:
+   `sudo tailscale serve --bg --https=8443 http://127.0.0.1:8081`.
+   Kein Funnel, keine Router-Portfreigabe. Die bisherige Tailscale-URL auf Port 443
+   bleibt unverändert. Falls Port 8443 schon genutzt wird, nicht überschreiben;
+   stattdessen einen freien HTTPS-Port wählen.
+4. Bei gleichbleibendem Hostnamen ist die vorgesehene URL
+   https://lagersystem.taild971f1.ts.net:8443/ (erst nach erfolgreicher Einrichtung).
+5. Einrichtungscode direkt auf dem Pi anzeigen:
+   `grep '^REGISTRATION_CODE=' ~/ffndf-pi/.env`.
+   Auf „Konto anlegen“ eigenes Konto erstellen (min. 12 Zeichen Passwort).
+   Den Code vertraulich halten, nicht in Chat, GitHub oder E-Mail kopieren.
+   Er bleibt für die Anlage des zweiten Kontos gültig. Ist keine weitere
+   Registrierung gewünscht, kann REGISTRATION_CODE in .env leer gesetzt und
+   der Dienst neu gestartet werden.
+6. In Einstellungen Organisationsanschrift, Bankverbindung, Rechnungshinweis
+   sowie Zahlungsziel kontrollieren und eintragen.
+
+## Daten und Betrieb
+
+- App: ~/ffndf-pi/
+- Datenbank: ~/ffndf-pi/data/ffndf.sqlite3
+- Konfiguration: ~/ffndf-pi/.env (privat)
+- Backup: ~/ffndf-pi/backups/
+- Dienst: ffndf.service
+- Prüfen: `systemctl status ffndf.service`
+- Protokoll: `sudo journalctl -u ffndf.service -n 50 --no-pager`
+- Manuelle Sicherung: `sudo systemctl start ffndf-backup.service`
+
+Das Installationsskript erstellt bei vorhandener App-Datenbank eine Sicherung,
+bevor es die Programmdateien ersetzt. Zur Wiederherstellung Dienst stoppen,
+Sicherung prüfen und kopieren; bestehende Datenbank vorher separat aufbewahren.
+Eine SD-Karte kann ausfallen: regelmäßig die Sicherungen zusätzlich verschlüsselt
+auf ein externes Medium übertragen.
+
+## Hinweise zum Stand
+
+Neue lokale Datenbank ist zunächst leer. Früher gespeicherte Sponsorendaten aus
+Floot/Render wurden nicht automatisch übernommen. Keine echten Spenderdaten in
+die separate Browser-Testversion eingeben.
+Dies ist ein Verwaltungswerkzeug mit kumulierten Teilzahlungen, keine
+revisionssichere Buchhaltung und keine Bankanbindung. Es gibt keine automatische
+Spendenmeldung, keine automatische E-Mail oder steuerrechtliche Spendenbestätigung.
+Druckdokumente und der Rechnungshinweis müssen vor produktivem Einsatz
+entsprechend der Organisation geprüft werden. Keine Sponsorendaten öffentlich
+freigeben; Zugriff nach Bedarf mit dem Berechtigungskonzept der Feuerwehr abstimmen.
+Der Jahresfilter basiert auf dem zugeordneten Bezugsjahr, nicht auf einer
+separaten chronologischen Buchungsliste.
+
+Lokaler SQLite-Logiktest: `python3 test_sqlite.py` (verwendet ein temporäres
+Verzeichnis und simuliert Flask-Transport). Vor produktiver Nutzung den echten
+Dienst und den Browserzugriff testen.
+
+## GitHub-Updates
+
+Der Raspberry-Pi-Zweig ist `pi` im Repository `kaindlniklas-design/ffndf`.
+Unter Einstellungen → System & Updates wird der dort veröffentlichte Versionsstand
+geprüft, die Versionshistorie angezeigt und der Installationsbefehl bereitgestellt.
+Es werden keine Sponsor- oder Spenderdaten an GitHub gesendet.
+
+Erste Installation aus GitHub und spätere Updates (idempotenter Befehl für Termius):
+
+```bash
+repo="$HOME/ffndf-pi-repo"; if [ -d "$repo/.git" ]; then git -C "$repo" pull --ff-only origin pi; else git clone --single-branch --branch pi https://github.com/kaindlniklas-design/ffndf.git "$repo"; fi && bash "$repo/install.sh"
+```
+
+Der Setup-Code und die SQLite-Datenbank liegen ausschließlich lokal. Die App
+installiert Updates nicht selbst mit Root-Rechten; der Administrator bestätigt
+den Installationsbefehl in Termius. Der bestehende Dienst ffndf wird dabei neu
+gestartet, Mein Zuhause bleibt unberührt.

@@ -64,18 +64,18 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(ok(a.api_sponsors).body['sponsors'])==1
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.0.3" and len(system["history"])==4
+    assert system["installed"]=="2.0.4" and len(system["history"])==5
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.0.4","released_at":"2026-12-29","history":[{"version":"2.0.4","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.0.5","released_at":"2026-12-29","history":[{"version":"2.0.5","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.0.4"
+    assert remote["update_available"] and remote["latest"]=="2.0.5"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.0.3"
+    assert offline["check_error"] and offline["installed"]=="2.0.4"
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")
     print('OK: SQLite-Schema, Registrierung/Login, Sponsoring, Teil-/Vollzahlung, Werbeleistungen, Rechnungsnummer, Geld-/Sachspenden, Export, Jahresübernahme, Wiederstart.')

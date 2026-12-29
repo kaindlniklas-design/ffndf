@@ -1,4 +1,4 @@
-# FF Niederndorf – Sponsoring & Spenden, Version 2.0.3
+# FF Niederndorf – Sponsoring & Spenden, Version 2.0.4
 
 Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
 Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
@@ -7,11 +7,11 @@ aus der bestehenden ffndf-App übernommen. Beträge und Werbeleistungen lassen s
 ## Enthalten
 
 - Jahresübersicht: zugesagte Beträge, tatsächliche Geldeingänge, offene Beträge.
-- Sponsoren: Kontaktdaten, Paket, Status, Teilzahlungen (kumuliert), letzte Zahlung, Fälligkeit, Werbeleistungs-Checkliste, Notizen.
+- Sponsoren: kompakte, aufklappbare Liste ohne seitliches Scrollen; Kontaktdaten, Paket, Status, Teilzahlungen (kumuliert), letzte Zahlung, Fälligkeit, Werbeleistungs-Checkliste, Notizen.
 - Spenden: Geldspenden (auch Teilzahlungen) und Sachspenden mit getrenntem Schätzwert, anonyme Spenden, Zweck, Zahlung/Gegenstand, Dankstatus.
 - Offene Aufgaben: Zahlungszusagen, Leistungen, Spendenzusagen, ausstehender Dank.
 - Druckbare Rechnungen und Zahlungs-/Empfangsbestätigungen, Jahresübersicht sowie CSV-Export.
-- Jahresübernahme der Sponsor-Stammdaten ohne Zahlungs- oder Rechnungshistorie.
+- CSV-Export und Jahresübernahme der Sponsor-Stammdaten ohne Zahlungs- oder Rechnungshistorie über das Drei-Punkte-Menü neben dem Statusfilter.
 - Geschützter Login mit Einrichtungscode, maximal zwei Konten wie bisher, Admin-Einstellungen.
 - SQLite-Datenbank, tägliche lokale Datensicherung (30 Tage), eigener systemd-Dienst.
 

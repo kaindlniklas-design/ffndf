@@ -1,7 +1,17 @@
 {
-  "version": "2.0.3",
-  "released_at": "2026-12-28",
+  "version": "2.0.4",
+  "released_at": "2026-12-29",
   "history": [
+    {
+      "version": "2.0.4",
+      "date": "2026-12-29",
+      "changes": [
+        "Sponsorenliste auf iPhone, Tablet und Desktop als kompakte aufklappbare Liste ohne horizontales Scrollen.",
+        "Paket, Betrag und Zahlungsstatus direkt unter dem Firmennamen; Antippen öffnet Kontaktdaten, Zahlungen, Rechnungsdaten, Werbeleistungen und Notizen.",
+        "Kompakte Such- und Filterleiste: CSV-Export und Jahresübernahme im Drei-Punkte-Menü, doppelten Sponsor-Button entfernt.",
+        "Bestehende Sponsorendaten und Bearbeitungsfunktionen bleiben unverändert."
+      ]
+    },
     {
       "version": "2.0.3",
       "date": "2026-12-28",

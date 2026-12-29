@@ -45,6 +45,56 @@ with tempfile.TemporaryDirectory() as tmp:
     number=ok(a.api_invoice_number,None,sid).body['invoice_number'];assert number=='2027-001',number
     assert ok(a.api_invoice_number,None,sid).body['invoice_number']==number
     assert call(a.api_sponsor_delete,None,sid)[1]==409
+    # Simulate the predecessor schema: the new table does not yet exist.
+    before=ok(a.api_sponsors).body["sponsors"][0]
+    with a.db_connect() as conn:
+        conn.execute("DROP TABLE fest_years")
+    a.init_db()
+    assert ok(a.api_sponsors).body["sponsors"][0]==before
+    annual=ok(a.api_fest_get,None,year).body
+    assert annual["saved"] and annual["config"]["packages"]["Gold"]["amount"]==300
+    cfg=annual["config"]
+    cfg.update(event_name="Musterfest 2027",start_date="2027-08-07",end_date="2027-08-08",
+               start_time="17:00",end_time="02:00",venue="Testplatz",contact="Testkontakt",
+               sponsor_deadline="2027-07-01",payment_due="2027-07-15",event_notes="Programm",
+               sponsoring_notes="Hinweis",catalog=["Plakat","Website","Tafel"])
+    cfg["packages"]={"Bronze":{"amount":130,"benefits":["Plakat"]},
+                     "Silber":{"amount":175,"benefits":["Website"]},
+                     "Gold":{"amount":325,"benefits":["Website","Tafel"]}}
+    assert call(a.api_fest_put,{"config":dict(cfg,end_date="2027-08-01")},year)[1]==400
+    assert call(a.api_fest_put,{"config":dict(cfg,catalog=["Tafel"])},year)[1]==400
+    assert call(a.api_fest_put,{"config":dict(cfg,catalog=["Plakat","Website","Tafel","tafel"])},year)[1]==400
+    assert call(a.api_fest_get,None,1999)[1]==400
+    ok(a.api_fest_put,{"config":cfg},year)
+    assert ok(a.api_sponsors).body["sponsors"][0]==before
+    assert ok(a.api_packages).body["packages"]["Gold"]==325
+    assert ok(a.api_packages).body["benefits"]["Gold"]=="Website\nTafel"
+    assert ok(a.api_fest_get,None,year+1).body["config"]["packages"]["Gold"]["amount"]==300
+    new_id=ok(a.api_sponsor_create,{"year":year,"company":"Muster B","package":"Gold"}).body["id"]
+    new=next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==new_id)
+    assert new["amount"]==325 and new["benefits"]=="Website\nTafel" and new["completed_benefits"]==[]
+    assert new["due_date"]=="2027-07-15"
+    # Explicitly deselected all default benefits and individually agreed amount.
+    custom=ok(a.api_sponsor_create,{"year":year,"company":"Muster C","package":"Gold","amount":42,"benefits":""}).body["id"]
+    custom_row=next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==custom)
+    assert custom_row["amount"]==42 and custom_row["benefits"]==""
+    ok(a.api_sponsor_delete,None,new_id)
+    ok(a.api_sponsor_delete,None,custom)
+    # Years with only festival settings are discoverable; values are independent.
+    import copy
+    target=copy.deepcopy(cfg);target.update(event_name="Musterfest 2029",start_date="2029-08-04",end_date="",payment_due="2029-07-15")
+    target["packages"]["Gold"]={"amount":450,"benefits":["Plakat"]}
+    assert call(a.api_rollover,{"from_year":year,"to_year":2029,"use_target_packages":True})[1]==409
+    ok(a.api_fest_put,{"config":target},2029)
+    assert 2029 in ok(a.api_years).body["years"]
+    assert ok(a.api_rollover,{"from_year":year,"to_year":2029,"use_target_packages":True}).body["count"]==1
+    req.args=Args(year="2029")
+    rolled=ok(a.api_sponsors).body["sponsors"][0]
+    assert rolled["amount"]==450 and rolled["benefits"]=="Plakat" and rolled["due_date"]=="2029-07-15"
+    assert rolled["received_amount"]==0 and rolled["completed_benefits"]==[] and not rolled["invoice_number"]
+    req.args=Args(year=str(year))
+    assert ok(a.api_sponsors).body["sponsors"][0]==before
+    assert ok(a.api_fest_get,None,year).body["config"]["packages"]["Gold"]["amount"]==325
     did=ok(a.api_donation_create,{'year':year,'donor':'Testspender','kind':'Geldspende','amount':'100','received_amount':'20','purpose':'Fahrzeug'}).body['id']
     ok(a.api_donation_update,{'year':year,'donor':'Testspender','kind':'Geldspende','amount':'100','received_amount':'100','thanked':True},did)
     ok(a.api_donation_create,{'year':year,'kind':'Sachspende','amount':'200','description':'Getränke','received':True})
@@ -64,18 +114,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(ok(a.api_sponsors).body['sponsors'])==1
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.0.4" and len(system["history"])==5
+    assert system["installed"]=="2.1.0" and len(system["history"])==6
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.0.5","released_at":"2026-12-29","history":[{"version":"2.0.5","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.1.1","released_at":"2026-12-29","history":[{"version":"2.1.1","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.0.5"
+    assert remote["update_available"] and remote["latest"]=="2.1.1"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.0.4"
+    assert offline["check_error"] and offline["installed"]=="2.1.0"
+    print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")
     print('OK: SQLite-Schema, Registrierung/Login, Sponsoring, Teil-/Vollzahlung, Werbeleistungen, Rechnungsnummer, Geld-/Sachspenden, Export, Jahresübernahme, Wiederstart.')

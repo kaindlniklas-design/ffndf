@@ -356,27 +356,94 @@ with tempfile.TemporaryDirectory() as tmp:
         a.smtplib.SMTP=MockSMTP
         assert call(a.api_invoice_mail_send,{"recipient":"test@example.invalid\nBCC: x@example.invalid","subject":"Test","body":"Test"},test_invoice)[1]==400
         assert not sent
+        with a.db_connect() as conn:
+            assert conn.execute("SELECT status FROM sponsors WHERE id=?",(test_invoice,)).fetchone()["status"]=="Rechnung erstellt"
+        class FailedSMTP(MockSMTP):
+            def send_message(self,msg):raise a.smtplib.SMTPException("mock failure")
+        a.smtplib.SMTP=FailedSMTP
+        assert call(a.api_invoice_mail_send,{"recipient":draft["recipient"],"subject":draft["subject"],"body":draft["body"]},test_invoice)[1]==502
+        with a.db_connect() as conn:
+            assert conn.execute("SELECT status,invoice_sent_at FROM sponsors WHERE id=?",(test_invoice,)).fetchone()=={"status":"Rechnung erstellt","invoice_sent_at":None}
+        a.smtplib.SMTP=MockSMTP
         ok(a.api_invoice_mail_send,{"recipient":draft["recipient"],"subject":draft["subject"],"body":draft["body"]},test_invoice)
+        with a.db_connect() as conn:
+            row=conn.execute("SELECT status,invoice_sent_at FROM sponsors WHERE id=?",(test_invoice,)).fetchone()
+            assert row["status"]=="Rechnung versendet" and row["invoice_sent_at"]
         assert len(sent)==1 and sent[0]["To"]==draft["recipient"]
         attachment=list(sent[0].iter_attachments())[0]
         assert attachment.get_filename()==draft["filename"] and attachment.get_payload(decode=True).startswith(b"%PDF-")
     print("OK: Du/Sie, Dateiname, SMTP-Konfiguration ohne Passwort-Rückgabe, Entwurf und simulierte PDF-E-Mail.")
     print("OK: Private Rechnungsvorlage, Bildvalidierung, Rechnungsanrede, Druckansicht/PDF und bestehende Rechnungsnummer.")
+    # New workflow, independent year and no external email.
+    req.args=Args(year="2040")
+    def current(sid):
+        return next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==sid)
+    def edit(sid,**changes):
+        row=current(sid);row.update(changes);ok(a.api_sponsor_update,row,sid);return current(sid)
+    w=ok(a.api_sponsor_create,{"year":2040,"company":"Workflow Test","package":""}).body["id"]
+    assert current(w)["status"]=="Noch nicht angefragt" and current(w)["amount"]==0
+    assert edit(w,status="Angefragt",status_manual=True)["status"]=="Angefragt"
+    assert edit(w,package="Gold",amount=300,benefits="Flyer\nWebsite",package_confirmed=True,status_manual=False)["status"]=="Zugesagt"
+    assert ok(a.api_dashboard).body["pledged"]==300
+    ok(a.api_invoice_number,None,w);assert current(w)["status"]=="Rechnung erstellt"
+    # Re-opening invoice does not produce a new stage or send.
+    ok(a.api_invoice_number,None,w);assert current(w)["status"]=="Rechnung erstellt"
+    assert edit(w,status="Rechnung versendet",status_manual=True)["invoice_sent_at"]
+    assert edit(w,received_amount=150,status_manual=False)["status"]=="Rechnung versendet"
+    assert ok(a.api_dashboard).body["open"]==150
+    assert edit(w,received_amount=300,status_manual=False)["status"]=="Bezahlt"
+    assert ok(a.api_dashboard).body["pledged"]==300 and ok(a.api_dashboard).body["open"]==0
+    assert ok(a.api_benefit_completion,{"year":2040,"benefit":"Flyer","completed":True},w).body["status"]=="Bezahlt"
+    assert ok(a.api_benefit_completion,{"year":2040,"benefit":"Website","completed":True},w).body["status"]=="Abgeschlossen"
+    assert ok(a.api_benefit_completion,{"year":2040,"benefit":"Website","completed":False},w).body["status"]=="Bezahlt"
+    assert edit(w,received_amount=200,status_manual=False)["status"]=="Rechnung versendet"
+    assert call(a.api_sponsor_update,dict(current(w),status="Abgeschlossen",status_manual=True),w)[1]==400
+    assert edit(w,status="Abgesagt",status_manual=True)["status"]=="Abgesagt"
+    assert ok(a.api_dashboard).body["paid"]==200  # cancelled never erases money
+    ok(a.api_rollover,{"from_year":2040,"to_year":2041});req.args=Args(year="2041")
+    copied=ok(a.api_sponsors).body["sponsors"][0]
+    assert copied["status"]=="Noch nicht angefragt" and copied["package"]=="Gold" and copied["invoice_sent_at"] is None
+    assert edit(copied["id"],company="Workflow Test geändert",status_manual=False)["status"]=="Noch nicht angefragt"
+    assert edit(copied["id"],package_confirmed=True,status_manual=False)["status"]=="Zugesagt"
+    # Exercise one-time migration against deliberately old statuses; preserve amounts.
+    old_db=a.DB_PATH
+    from pathlib import Path
+    a.DB_PATH=Path(tmp)/"legacy-workflow.sqlite3"
+    a.init_db()
+    with a.db_connect() as conn:
+        conn.execute("ALTER TABLE sponsors DROP COLUMN invoice_sent_at")
+        conn.execute("ALTER TABLE sponsors DROP COLUMN follow_up_needed")
+        for company,st,paid,received,number,done in [
+            ("Alt offen","Zugesagt",0,100,"2026-001","[]"),("Alt bezahlt","Zugesagt",1,300,"","[]"),
+            ("Alt abgeschlossen","Zugesagt",1,300,"",json.dumps(["Flyer"])),("Alt nachfassen","Nachfassen",0,0,"","[]"),
+            ("Alt abgesagt","Abgesagt",0,0,"","[]")]:
+            conn.execute("INSERT INTO sponsors(year,company,status,paid,received_amount,amount,invoice_number,benefits,completed_benefits) VALUES(2026,?,?,?,?,300,?,?,?)",(company,st,paid,received,number,"Flyer",done))
+    a.init_db();a.init_db()
+    with a.db_connect() as conn:
+        legacy={x["company"]:x for x in conn.execute("SELECT * FROM sponsors")}
+        assert legacy["Alt offen"]["status"]=="Rechnung erstellt" and legacy["Alt offen"]["received_amount"]==100
+        assert legacy["Alt bezahlt"]["status"]=="Bezahlt"
+        assert legacy["Alt abgeschlossen"]["status"]=="Abgeschlossen"
+        assert legacy["Alt nachfassen"]["status"]=="Angefragt" and legacy["Alt nachfassen"]["follow_up_needed"]==1
+        assert legacy["Alt abgesagt"]["status"]=="Abgesagt"
+        assert all(x["invoice_sent_at"] is None for x in legacy.values())
+    a.DB_PATH=old_db
+    print("OK: Status-Ablauf, echte Zahlungssummen, Abbruch, erneute Paketzusage, Altbestand und Versandstatus.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.3.8" and len(system["history"])==16
+    assert system["installed"]=="2.3.9" and len(system["history"])==17
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.3.9","released_at":"2026-12-29","history":[{"version":"2.3.9","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.4.0","released_at":"2026-12-29","history":[{"version":"2.4.0","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.3.9"
+    assert remote["update_available"] and remote["latest"]=="2.4.0"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.3.8"
+    assert offline["check_error"] and offline["installed"]=="2.3.9"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

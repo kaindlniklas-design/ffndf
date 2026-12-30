@@ -1,7 +1,17 @@
 {
-  "version": "2.3.8",
+  "version": "2.3.9",
   "released_at": "2026-12-30",
   "history": [
+    {
+      "version": "2.3.9",
+      "date": "2026-12-30",
+      "changes": [
+        "Neue Kopfzeile: FFNDF – UNTERSTÜTZUNGSMANAGEMENT, unabhängig vom Festdatum.",
+        "Versionshistorie kompakt: Versionsnummer, Datum und installierte Version; Änderungen manuell aufklappen, jeweils nur eine Version offen.",
+        "Sponsoring-Status mit acht Schritten von Noch nicht angefragt bis Abgeschlossen oder Abgesagt. Paketbestätigung, Rechnungserstellung, bestätigter Versand, vollständige Zahlung und erledigte Werbeleistungen aktualisieren den Status automatisch.",
+        "Statusbalken öffnen die gefilterte Sponsorenliste. Überfällige Zahlungseingänge und Nachfassen werden hervorgehoben. Bestehende Daten und Zahlungen bleiben erhalten; frühere Rechnungen werden nicht pauschal als versendet markiert."
+      ]
+    },
     {
       "version": "2.3.8",
       "date": "2026-12-30",

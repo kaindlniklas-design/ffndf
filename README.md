@@ -1,4 +1,4 @@
-# FF Niederndorf – Sponsoring & Spenden, Version 2.3.8
+# FF Niederndorf – Sponsoring & Spenden, Version 2.3.9
 
 Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
 Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
@@ -141,3 +141,11 @@ gestartet, Mein Zuhause bleibt unberührt.
 - Einmalig install.sh aus main über Termius ausführen. Das legt zusätzlich die eigenen root-geschützten FFNDf-Update-Dienste an. Keine Änderung der anderen Raspberry-Pi-Dienste.
 - Anschließend im Adminbereich System & Updates → Updates suchen → Update installieren. Nur offizielle neuere Versionen aus main; kompatible Programmdateien werden vorab geprüft, die SQLite-Datenbank und vorige Programmdateien gesichert. Währenddessen ist die App vorübergehend schreibgeschützt. Bei fehlgeschlagener Gesundheitsprüfung wird die vorherige Version wiederhergestellt.
 - System-/Abhängigkeitsänderungen (und Änderungen am root-geschützten Update-Worker) erfordern weiterhin den manuellen Installer. Bei Stromausfall oder einem fehlgeschlagenen Rückrollvorgang die privaten Sicherungen nicht löschen; im Zweifel Dienststatus und Journal über Termius prüfen.
+
+
+## 2.3.9 – Unterstützungsmanagement
+- Die Versionshistorie ist eingeklappt; immer nur eine Version geöffnet.
+- Neue Sponsoren ohne Paket starten mit „Noch nicht angefragt“. Paketauswahl bestätigt die Zusage; bei kopierten Vorjahrespaketen über „Dieses Paket als zugesagt bestätigen“ bestätigen. Der Status kann bewusst manuell geändert werden.
+- Rechnung erstellen (Bestätigung), Mailserver-annahme, Zahlungseingang und Werbeleistungen aktualisieren den Ablauf. „Bezahlt“ verlangt vollständigen Zahlungseingang; „Abgeschlossen“ zusätzlich alle vereinbarten Leistungen. Teilzahlungen bleiben Teilzahlungen. Beim Rückgängigmachen der Zahlung/Leistung wird der Status neu abgeleitet.
+- Versanddatum wird nur bei erfolgreicher SMTP-Annahme bzw. manuell bestätigtem Versand vermerkt. Alte interne Rechnungsnummern belegen nur die Erstellung, nicht den Versand. Frühere Nachfassen-Einträge bleiben als getrennte Markierung erhalten.
+- Statusbalken sind Filter; überfällige Beträge werden in der Liste und Aufgaben sichtbar. Bestätigte Sponsorings werden über alle fortgeschrittenen Statusstufen summiert.

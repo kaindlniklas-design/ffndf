@@ -52,6 +52,7 @@ with tempfile.TemporaryDirectory() as tmp:
         conn.execute("ALTER TABLE app_settings DROP COLUMN show_invoice_number")
         conn.execute("DROP TABLE invoice_layout")
         conn.execute("ALTER TABLE sponsors DROP COLUMN invoice_salutation")
+        conn.execute("ALTER TABLE sponsors DROP COLUMN address_addition")
         conn.execute("DROP TABLE fest_years")
         conn.execute("DROP TABLE sponsor_logos")
         conn.execute("DROP TABLE logo_assets")
@@ -88,6 +89,27 @@ with tempfile.TemporaryDirectory() as tmp:
     new=next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==new_id)
     assert new["amount"]==325 and new["benefits"]=="Website\nTafel" and new["completed_benefits"]==[]
     assert new["due_date"]=="2027-07-15"
+    assert new["address_addition"]==""
+    # Optional address line: create/update, validation, backward-compatible edit, export.
+    assert call(a.api_sponsor_create,{"year":year,"company":"Muster","address_addition":{"invalid":True}})[1]==400
+    assert call(a.api_sponsor_create,{"year":year,"company":"Muster","address_addition":"A\nB"})[1]==400
+    payload={**new,"address_addition":" c/o Abteilung & Test "}
+    ok(a.api_sponsor_update,payload,new_id)
+    row=next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==new_id)
+    assert row["address_addition"]=="c/o Abteilung & Test"
+    assert call(a.api_sponsor_update,dict(row,address_addition="x"*251),new_id)[1]==400
+    legacy={k:v for k,v in row.items() if k!="address_addition"}
+    ok(a.api_sponsor_update,legacy,new_id)
+    assert next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==new_id)["address_addition"]=="c/o Abteilung & Test"
+    import csv
+    rows=list(csv.DictReader(io.StringIO(ok(a.api_export).body.lstrip("\ufeff")),delimiter=";"))
+    assert next(r for r in rows if r["Firma"]=="Muster B")["Adresszusatz"]=="c/o Abteilung & Test"
+    ok(a.api_sponsor_update,dict(row,address_addition=""),new_id)
+    assert next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==new_id)["address_addition"]==""
+    ok(a.api_sponsor_update,dict(before,address_addition="Geschäftsstelle"),sid)
+    before=next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==sid)
+    assert before["address_addition"]=="Geschäftsstelle"
+
     # Explicitly deselected all default benefits and individually agreed amount.
     custom=ok(a.api_sponsor_create,{"year":year,"company":"Muster C","package":"Gold","amount":42,"benefits":""}).body["id"]
     custom_row=next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==custom)
@@ -106,6 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
     rolled=ok(a.api_sponsors).body["sponsors"][0]
     assert rolled["amount"]==450 and rolled["benefits"]=="Plakat" and rolled["due_date"]=="2029-07-15"
     assert rolled["received_amount"]==0 and rolled["completed_benefits"]==[] and not rolled["invoice_number"]
+    assert rolled["address_addition"]=="Geschäftsstelle"
     req.args=Args(year=str(year))
     assert ok(a.api_sponsors).body["sponsors"][0]==before
     assert ok(a.api_fest_get,None,year).body["config"]["packages"]["Gold"]["amount"]==325
@@ -237,11 +260,12 @@ with tempfile.TemporaryDirectory() as tmp:
     req.path="/api/settings"
     assert a.no_cache(Response()).headers["X-Frame-Options"]=="DENY"
     invoice_benefits=["Testleistung A","Testleistung B","Testleistung C","Testleistung D","Testleistung E","Logo & Website"]
-    test_invoice=ok(a.api_sponsor_create,{"year":year,"company":"Muster <Firma>","package":"Silber","invoice_salutation":"Liebe Testperson","address":"Teststraße 2","benefits":"\n".join(invoice_benefits)}).body["id"]
+    test_invoice=ok(a.api_sponsor_create,{"year":year,"company":"Muster <Firma>","package":"Silber","invoice_salutation":"Liebe Testperson","address":"Teststraße 2","address_addition":"Abteilung <Test>","benefits":"\n".join(invoice_benefits)}).body["id"]
     ok(a.api_invoice_number,None,test_invoice)
     rendered=ok(a.api_sponsor_invoice,None,test_invoice).body
     assert "Liebe Testperson," in rendered and "Muster &lt;Firma&gt;" in rendered
     assert "<li>Logo &amp; Website</li>" in rendered
+    assert "Muster &lt;Firma&gt;<br>Abteilung &lt;Test&gt;<br>Teststraße 2" in rendered
     if a.invoice_pdf_available():
         assert ok(a.api_sponsor_invoice_pdf,None,test_invoice).body.startswith(b"%PDF-")
     # Prepared PDF: synthetic background, no personal data. Metadata must
@@ -268,6 +292,7 @@ with tempfile.TemporaryDirectory() as tmp:
         extracted=" ".join(page.extract_text() for page in pdf.pages)
         assert "TESTBRIEFBOGEN" in extracted
         assert "Leistungen" in extracted and "Beschreibung" not in extracted
+        assert extracted.index("Muster <Firma>")<extracted.index("Abteilung <Test>")<extracted.index("Teststraße 2")
         assert len(pdf.pages)==1
         for benefit in invoice_benefits:
             assert any(line.strip().endswith(benefit) for line in extracted.splitlines()),benefit
@@ -295,19 +320,19 @@ with tempfile.TemporaryDirectory() as tmp:
     print("OK: Private Rechnungsvorlage, Bildvalidierung, Rechnungsanrede, Druckansicht/PDF und bestehende Rechnungsnummer.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.3.5" and len(system["history"])==13
+    assert system["installed"]=="2.3.6" and len(system["history"])==14
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.3.6","released_at":"2026-12-29","history":[{"version":"2.3.6","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.3.7","released_at":"2026-12-29","history":[{"version":"2.3.7","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.3.6"
+    assert remote["update_available"] and remote["latest"]=="2.3.7"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.3.5"
+    assert offline["check_error"] and offline["installed"]=="2.3.6"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

@@ -1,0 +1,383 @@
+"""SQLite and route logic smoke test, with minimal mocked Flask transport.
+Run with: python3 test_sqlite.py
+No server or external modules required. Use only a temporary database.
+"""
+import os, tempfile, types, sys, importlib, io, json, sqlite3
+class Response:
+    def __init__(self,body=None,**kwargs): self.body=body;self.cookies={};self.headers=kwargs.get('headers',{})
+    def set_cookie(self,k,v,**kwargs): self.cookies[k]=v
+    def delete_cookie(self,k,**kwargs):self.cookies.pop(k,None)
+class Flask:
+    def __init__(self,*a):self.config={}
+    def __getattr__(self,k):return lambda *args,**kwargs: args[0] if args and callable(args[0]) else lambda fn:fn
+class Args(dict):
+    def get(self,k,d=None,type=None):
+        v=super().get(k,d)
+        try:return type(v) if type else v
+        except (ValueError,TypeError):return d
+class Request:
+    def __init__(self):self.body={};self.args=Args();self.cookies={};self.mimetype="application/json";self.form={};self.files={}
+    def get_json(self,**kwargs):return self.body
+req=Request()
+flask=types.ModuleType('flask');flask.Flask=Flask;flask.Response=Response;flask.jsonify=lambda **kw:Response(kw);flask.request=req
+with tempfile.TemporaryDirectory() as tmp:
+    os.environ['FFNDF_DB']=tmp+'/test.sqlite3';os.environ['REGISTRATION_CODE']='test-code-not-for-production'
+    sys.modules['flask']=flask
+    import app as a
+    def call(fn,body=None,*args):
+        req.body=body or {};result=fn(*args);return result if isinstance(result,tuple) else (result,200)
+    def ok(fn,body=None,*args):
+        res,status=call(fn,body,*args);assert status in (200,201),(fn.__name__,status,res.body);return res
+    assert call(a.api_sponsors)[1]==401
+    assert call(a.api_register,{'registration_code':'wrong'})[1]==403
+    reg=ok(a.api_register,{'registration_code':os.environ['REGISTRATION_CODE'],'display_name':'Test','email':'test@example.invalid','password':'Strong-Password-Test'})
+    req.cookies=reg.cookies
+    assert a.current_user()['role']=='admin'
+    assert call(a.api_login,{'email':'test@example.invalid','password':'wrong'})[1]==401
+    req.cookies=ok(a.api_login,{'email':'test@example.invalid','password':'Strong-Password-Test'}).cookies
+    year=2027;req.args=Args(year=str(year))
+    sid=ok(a.api_sponsor_create,{'year':year,'company':'Muster A','package':'Gold','status':'Zugesagt','amount':'300','received_amount':'100','benefits':'A\nB','completed_benefits':['A','other']}).body['id']
+    d=ok(a.api_dashboard).body;assert d['pledged']==300 and d['paid']==100 and d['open']==200,d
+    s=ok(a.api_sponsors).body['sponsors'][0];assert s['completed_benefits']==['A'] and s['paid'] is False
+    ok(a.api_sponsor_update,{'year':year,'company':'Muster A','package':'Gold','status':'Zugesagt','amount':'300','received_amount':'300','benefits':'A\nB','completed_benefits':['A','B']},sid)
+    assert ok(a.api_dashboard).body['paid']==300
+    assert ok(a.api_sponsors).body['sponsors'][0]['paid']
+    number=ok(a.api_invoice_number,None,sid).body['invoice_number'];assert number=='2027-001',number
+    assert ok(a.api_invoice_number,None,sid).body['invoice_number']==number
+    assert call(a.api_sponsor_delete,None,sid)[1]==409
+    # Simulate the predecessor schema: the new table does not yet exist.
+    before=ok(a.api_sponsors).body["sponsors"][0]
+    with a.db_connect() as conn:
+        conn.execute("UPDATE app_settings SET tax_note=? WHERE id=1",(a.OLD_TAX_NOTE,))
+        conn.execute("ALTER TABLE app_settings DROP COLUMN show_invoice_number")
+        conn.execute("DROP TABLE invoice_layout")
+        conn.execute("ALTER TABLE sponsors DROP COLUMN invoice_salutation")
+        conn.execute("ALTER TABLE sponsors DROP COLUMN address_addition")
+        conn.execute("ALTER TABLE sponsors DROP COLUMN salutation_mode")
+        conn.execute("DROP TABLE fest_years")
+        conn.execute("DROP TABLE sponsor_logos")
+        conn.execute("DROP TABLE logo_assets")
+        conn.execute("ALTER TABLE sponsors DROP COLUMN logo_received")
+    a.init_db()
+    assert ok(a.api_sponsors).body["sponsors"][0]==before
+    assert ok(a.api_settings_get).body["settings"]["tax_note"]==a.DEFAULT_TAX_NOTE
+    with a.db_connect() as conn:
+        conn.execute("UPDATE app_settings SET tax_note=? WHERE id=1",("Eigener Hinweis",))
+    a.init_db()
+    assert ok(a.api_settings_get).body["settings"]["tax_note"]=="Eigener Hinweis"
+    with a.db_connect() as conn:
+        conn.execute("UPDATE app_settings SET tax_note=? WHERE id=1",(a.DEFAULT_TAX_NOTE,))
+    annual=ok(a.api_fest_get,None,year).body
+    assert annual["saved"] and annual["config"]["packages"]["Gold"]["amount"]==300
+    cfg=annual["config"]
+    cfg.update(event_name="Musterfest 2027",start_date="2027-08-07",end_date="2027-08-08",
+               start_time="17:00",end_time="02:00",venue="Testplatz",contact="Testkontakt",
+               sponsor_deadline="2027-07-01",payment_due="2027-07-15",event_notes="Programm",
+               sponsoring_notes="Hinweis",catalog=["Plakat","Website","Tafel"])
+    cfg["packages"]={"Bronze":{"amount":130,"benefits":["Plakat"]},
+                     "Silber":{"amount":175,"benefits":["Website"]},
+                     "Gold":{"amount":325,"benefits":["Website","Tafel"]}}
+    assert call(a.api_fest_put,{"config":dict(cfg,end_date="2027-08-01")},year)[1]==400
+    assert call(a.api_fest_put,{"config":dict(cfg,catalog=["Tafel"])},year)[1]==400
+    assert call(a.api_fest_put,{"config":dict(cfg,catalog=["Plakat","Website","Tafel","tafel"])},year)[1]==400
+    assert call(a.api_fest_get,None,1999)[1]==400
+    ok(a.api_fest_put,{"config":cfg},year)
+    assert ok(a.api_sponsors).body["sponsors"][0]==before
+    assert ok(a.api_packages).body["packages"]["Gold"]==325
+    assert ok(a.api_packages).body["benefits"]["Gold"]=="Website\nTafel"
+    assert ok(a.api_fest_get,None,year+1).body["config"]["packages"]["Gold"]["amount"]==300
+    new_id=ok(a.api_sponsor_create,{"year":year,"company":"Muster B","package":"Gold"}).body["id"]
+    new=next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==new_id)
+    assert new["amount"]==325 and new["benefits"]=="Website\nTafel" and new["completed_benefits"]==[]
+    assert new["due_date"]=="2027-07-15"
+    assert new["address_addition"]==""
+    # Optional address line: create/update, validation, backward-compatible edit, export.
+    assert call(a.api_sponsor_create,{"year":year,"company":"Muster","address_addition":{"invalid":True}})[1]==400
+    assert call(a.api_sponsor_create,{"year":year,"company":"Muster","address_addition":"A\nB"})[1]==400
+    payload={**new,"address_addition":" c/o Abteilung & Test "}
+    ok(a.api_sponsor_update,payload,new_id)
+    row=next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==new_id)
+    assert row["address_addition"]=="c/o Abteilung & Test"
+    assert call(a.api_sponsor_update,dict(row,address_addition="x"*251),new_id)[1]==400
+    legacy={k:v for k,v in row.items() if k!="address_addition"}
+    ok(a.api_sponsor_update,legacy,new_id)
+    assert next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==new_id)["address_addition"]=="c/o Abteilung & Test"
+    import csv
+    rows=list(csv.DictReader(io.StringIO(ok(a.api_export).body.lstrip("\ufeff")),delimiter=";"))
+    assert next(r for r in rows if r["Firma"]=="Muster B")["Adresszusatz"]=="c/o Abteilung & Test"
+    ok(a.api_sponsor_update,dict(row,address_addition=""),new_id)
+    assert next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==new_id)["address_addition"]==""
+    ok(a.api_sponsor_update,dict(before,address_addition="Geschäftsstelle"),sid)
+    before=next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==sid)
+    assert before["address_addition"]=="Geschäftsstelle"
+
+    # Explicitly deselected all default benefits and individually agreed amount.
+    custom=ok(a.api_sponsor_create,{"year":year,"company":"Muster C","package":"Gold","amount":42,"benefits":""}).body["id"]
+    custom_row=next(r for r in ok(a.api_sponsors).body["sponsors"] if r["id"]==custom)
+    assert custom_row["amount"]==42 and custom_row["benefits"]==""
+    ok(a.api_sponsor_delete,None,new_id)
+    ok(a.api_sponsor_delete,None,custom)
+    # Years with only festival settings are discoverable; values are independent.
+    import copy
+    target=copy.deepcopy(cfg);target.update(event_name="Musterfest 2029",start_date="2029-08-04",end_date="",payment_due="2029-07-15")
+    target["packages"]["Gold"]={"amount":450,"benefits":["Plakat"]}
+    assert call(a.api_rollover,{"from_year":year,"to_year":2029,"use_target_packages":True})[1]==409
+    ok(a.api_fest_put,{"config":target},2029)
+    assert 2029 in ok(a.api_years).body["years"]
+    assert ok(a.api_rollover,{"from_year":year,"to_year":2029,"use_target_packages":True}).body["count"]==1
+    req.args=Args(year="2029")
+    rolled=ok(a.api_sponsors).body["sponsors"][0]
+    assert rolled["amount"]==450 and rolled["benefits"]=="Plakat" and rolled["due_date"]=="2029-07-15"
+    assert rolled["received_amount"]==0 and rolled["completed_benefits"]==[] and not rolled["invoice_number"]
+    assert rolled["address_addition"]=="Geschäftsstelle"
+    req.args=Args(year=str(year))
+    assert ok(a.api_sponsors).body["sponsors"][0]==before
+    assert ok(a.api_fest_get,None,year).body["config"]["packages"]["Gold"]["amount"]==325
+    did=ok(a.api_donation_create,{'year':year,'donor':'Testspender','kind':'Geldspende','amount':'100','received_amount':'20','purpose':'Fahrzeug'}).body['id']
+    ok(a.api_donation_update,{'year':year,'donor':'Testspender','kind':'Geldspende','amount':'100','received_amount':'100','thanked':True},did)
+    ok(a.api_donation_create,{'year':year,'kind':'Sachspende','amount':'200','description':'Getränke','received':True})
+    assert call(a.api_donation_create,{'year':year,'kind':'Geldspende','amount':'-5','received_amount':'0'})[1]==400
+    assert call(a.api_donation_update,{'year':year,'kind':'Geldspende','amount':'100','received_amount':'100','cancelled':True},did)[1]==400
+    donations=ok(a.api_donations).body['donations']; assert len(donations)==2
+    assert sum(x['received_amount'] for x in donations)==100
+    assert 'Testspender' in ok(a.api_donation_export).body
+    assert 'Zahlungseingang EUR' in ok(a.api_export).body
+    assert ok(a.api_rollover,{'from_year':year,'to_year':year+1}).body['count']==1
+    assert ok(a.api_rollover,{'from_year':year,'to_year':year+1}).body['count']==0
+    req.args=Args(year=str(year+1))
+    row=ok(a.api_sponsors).body['sponsors'][0];assert not row['paid'] and row['received_amount']==0 and row['invoice_number']=='' and row['completed_benefits']==[]
+    assert ok(a.api_dashboard).body['paid']==0
+    assert year in ok(a.api_years).body['years']
+    a.init_db()
+    assert len(ok(a.api_sponsors).body['sponsors'])==1
+    # The per-benefit endpoint changes one fulfilment at a time and preserves all other data.
+    req.args=Args(year=str(year))
+    assert call(a.api_benefit_completion,{"year":year,"benefit":"not agreed","completed":True},sid)[1]==409
+    assert call(a.api_benefit_completion,{"year":year+1,"benefit":"A","completed":True},sid)[1]==404
+    assert ok(a.api_benefit_completion,{"year":year,"benefit":"B","completed":False},sid).body["completed_benefits"]==["A"]
+    assert ok(a.api_benefit_completion,{"year":year,"benefit":"B","completed":True},sid).body["completed_benefits"]==["A","B"]
+    assert ok(a.api_benefit_completion,{"year":year,"benefit":"B","completed":True},sid).body["completed_benefits"]==["A","B"]
+    assert ok(a.api_sponsors).body["sponsors"][0]["completed_benefits"]==["A","B"]
+    logo_year=2030
+    req.args=Args(year=str(logo_year))
+    new={"year":logo_year,"company":"Logo Beispiel","package":"Silber","benefits":"Festflyer\nWebsite","logo_received":True}
+    lid=ok(a.api_sponsor_create,new).body["id"]
+    row=ok(a.api_sponsors).body["sponsors"][0]
+    assert row["logo_received"] and not row["logo_name"]
+    assert call(a.api_sponsor_logo,None,lid)[1]==404
+    class Upload(io.BytesIO):
+        def __init__(self,name,content):
+            super().__init__(content);self.filename=name
+    def multipart(fn,payload,name,content,*args):
+        req.mimetype="multipart/form-data";req.form={"payload":json.dumps(payload)};req.files={"logo":Upload(name,content)}
+        try:return call(fn,None,*args)
+        finally:req.mimetype="application/json";req.form={};req.files={}
+    sample=b"%PDF-1.4\n% test artwork\n"
+    assert multipart(a.api_sponsor_update,new,"wrong.pdf",b"not a pdf",lid)[1]==400
+    assert multipart(a.api_sponsor_update,new,"Logo Firma.pdf",sample,lid)[1]==200
+    row=ok(a.api_sponsors).body["sponsors"][0]
+    assert row["logo_received"] and row["logo_name"]=="Logo Firma.pdf" and row["logo_size"]==len(sample)
+    downloaded=ok(a.api_sponsor_logo,None,lid)
+    assert downloaded.body==sample and "attachment" in downloaded.headers["Content-Disposition"]
+    assert "Logo%20Firma.pdf" in downloaded.headers["Content-Disposition"]
+    old_cookies=req.cookies;req.cookies={}
+    assert call(a.api_sponsor_logo,None,lid)[1]==401
+    req.cookies=old_cookies
+    assert ok(a.api_benefit_completion,{"year":logo_year,"benefit":"Festflyer","completed":True},lid).body["completed_benefits"]==["Festflyer"]
+    assert ok(a.api_benefit_completion,{"year":logo_year,"benefit":"Website","completed":True},lid).body["completed_benefits"]==["Festflyer","Website"]
+    row=ok(a.api_sponsors).body["sponsors"][0]
+    assert row["logo_name"]=="Logo Firma.pdf" and row["completed_benefits"]==["Festflyer","Website"]
+    assert "Logo vorhanden" in ok(a.api_export).body
+    assert ok(a.api_rollover,{"from_year":logo_year,"to_year":logo_year+1}).body["count"]==1
+    req.args=Args(year=str(logo_year+1))
+    copied=ok(a.api_sponsors).body["sponsors"][0]
+    assert copied["logo_received"] and copied["logo_name"]=="Logo Firma.pdf" and copied["completed_benefits"]==[]
+    with a.db_connect() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM logo_assets").fetchone()["n"]==1
+        assert conn.execute("SELECT COUNT(*) AS n FROM sponsor_logos").fetchone()["n"]==2
+        with sqlite3.connect(tmp+"/backup.sqlite3") as dst:
+            conn.backup(dst)
+            assert dst.execute("SELECT content FROM logo_assets").fetchone()[0]==sample
+    # Removing a link cannot destroy the other year's logo.
+    req.args=Args(year=str(logo_year))
+    ok(a.api_sponsor_update,dict(new,remove_logo=True,logo_received=False),lid)
+    assert call(a.api_sponsor_logo,None,lid)[1]==404
+    assert not ok(a.api_sponsors).body["sponsors"][0]["logo_received"]
+    assert ok(a.api_sponsor_logo,None,copied["id"]).body==sample
+    req.args=Args(year=str(logo_year+1))
+    ok(a.api_sponsor_delete,None,copied["id"])
+    with a.db_connect() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM logo_assets").fetchone()["n"]==0
+    # Upload and create atomically, and reject oversize/unsupported artwork.
+    resp,status=multipart(a.api_sponsor_create,dict(new,company="Neuer Sponsor"),"neues.svg",b'<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    assert status==200
+    created=resp.body["id"]
+    assert ok(a.api_sponsor_logo,None,created).body.startswith(b"<svg")
+    assert multipart(a.api_sponsor_create,dict(new,company="Invalid"),"x.pdf",b"%PDF-"+b"x"*a.LOGO_MAX_BYTES)[1]==400
+    assert call(a.api_benefit_completion,{"year":logo_year,"benefit":"Festflyer","completed":"true"},created)[1]==400
+    ok(a.api_sponsor_update,dict(new,company="Neuer Sponsor",status="Abgesagt"),created)
+    assert call(a.api_benefit_completion,{"year":logo_year,"benefit":"Festflyer","completed":True},created)[1]==409
+    assert ok(a.api_sponsor_logo,None,created).body.startswith(b"<svg")
+    # Private invoice template, both image slots, greeting, PDF and legacy number.
+    default_layout=ok(a.api_invoice_layout_get).body["layout"]
+    assert not default_layout["use_signature"]
+    # A generated 1 px PNG, not a real logo or signature.
+    import struct,zlib,base64
+    def chunk(tag,data):
+        return struct.pack(">I",len(data))+tag+data+struct.pack(">I",zlib.crc32(tag+data)&0xffffffff)
+    px=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(b"\x00\xff\xff\xff"))+chunk(b"IEND",b"")
+    img="data:image/png;base64,"+base64.b64encode(px).decode()
+    invoice_config={"layout":{"logo":img,"signature":img,"use_signature":True,"commander_name":"Testkommandant","editor_name":"Testbearbeiter","payment_reference":"Test {year} {invoice}"},"organization":{"organization":"Musterfeuerwehr","address":"Musterstraße 1\nA-0000 Musterort","email":"test@example.invalid","phone":"Testnummer","iban":"AT00 TEST","bic":"TEST"}}
+    assert call(a.api_invoice_layout_put,{"layout":{"logo":"data:image/svg+xml;base64,abc"}})[1]==400
+    assert ok(a.api_invoice_layout_put,invoice_config).body["layout"]["use_signature"]
+    assert ok(a.api_invoice_layout_get).body["layout"]["logo"]==img
+    assert call(a.api_invoice_layout_put,{"layout":{"use_signature":"yes"}})[1]==400
+    assert ok(a.api_invoice_layout_get).body["layout"]["use_signature"]
+    req.args=Args(year=str(year))
+    assert ok(a.api_invoice_number,None,sid).body["invoice_number"]==number
+    rendered=ok(a.api_sponsor_invoice,None,sid).body
+    assert "A4" in rendered and "Musterfeuerwehr" in rendered and "AT00 TEST" in rendered
+    assert "Unterschrift des Kommandanten" in rendered and "2027-001" not in rendered
+    assert a.DEFAULT_TAX_NOTE in rendered
+    assert "<th>Leistungen</th>" in rendered and "<th>Beschreibung</th>" not in rendered
+    assert '<ul class="invoice-benefits"><li>A</li><li>B</li></ul>' in rendered
+    assert a.invoice_benefit_lines({"benefits":" A \nB\nA\n"})==["A","B"]
+    assert a.invoice_benefit_lines({"benefits":""})==["Sponsoring des Feuerwehrfestes"]
+    settings=ok(a.api_settings_get).body["settings"]
+    assert settings["show_invoice_number"] is False
+    assert settings["tax_note"]==a.DEFAULT_TAX_NOTE
+    # Number display is reversible without destroying the internal number.
+    ok(a.api_settings_put,{"settings":dict(settings,show_invoice_number=True)})
+    assert "2027-001" in ok(a.api_sponsor_invoice,None,sid).body
+    ok(a.api_settings_put,{"settings":dict(settings,show_invoice_number=False)})
+    assert "2027-001" not in ok(a.api_sponsor_invoice,None,sid).body
+    assert ok(a.api_invoice_number,None,sid).body["invoice_number"]==number
+    req.args=Args(embedded="1")
+    assert '<div class="actions">' not in ok(a.api_sponsor_invoice,None,sid).body
+    req.args=Args(year=str(year))
+    # Frame permission is restricted to the same-origin invoice preview.
+    req.path=f"/api/sponsors/{sid}/invoice"
+    assert a.no_cache(Response()).headers["X-Frame-Options"]=="SAMEORIGIN"
+    req.path="/api/settings"
+    assert a.no_cache(Response()).headers["X-Frame-Options"]=="DENY"
+    invoice_benefits=["Testleistung A","Testleistung B","Testleistung C","Testleistung D","Testleistung E","Logo & Website"]
+    test_invoice=ok(a.api_sponsor_create,{"year":year,"company":"Muster <Firma>","package":"Silber","invoice_salutation":"Liebe Testperson","address":"Teststraße 2","address_addition":"Abteilung <Test>","benefits":"\n".join(invoice_benefits)}).body["id"]
+    ok(a.api_invoice_number,None,test_invoice)
+    rendered=ok(a.api_sponsor_invoice,None,test_invoice).body
+    assert "Liebe Testperson," in rendered and "Muster &lt;Firma&gt;" in rendered
+    assert "<li>Logo &amp; Website</li>" in rendered
+    assert "Muster &lt;Firma&gt;<br>Abteilung &lt;Test&gt;<br>Teststraße 2" in rendered
+    bank=rendered.split('<section class="bank">',1)[1].split('</section>',1)[0]
+    assert '<div class="bank-details">' in bank and '<p class="bank-tax">' in bank
+    assert bank.index("IBAN:")<bank.index("BIC:")<bank.index("Verwendungszweck:")<bank.index("Fällig am:")<bank.index('class="bank-tax"')
+
+    if a.invoice_pdf_available():
+        assert ok(a.api_sponsor_invoice_pdf,None,test_invoice).body.startswith(b"%PDF-")
+    # Prepared PDF: synthetic background, no personal data. Metadata must
+    # not appear in generated invoice; imported template is never public.
+    if a.invoice_background_available():
+        from pypdf import PdfReader,PdfWriter
+        from reportlab.pdfgen import canvas
+        from reportlab.lib.pagesizes import A4
+        layout_source=ok(a.api_invoice_layout_get).body
+        metadata={"format":"FFNDF_INVOICE_LAYOUT_V1",**layout_source}
+        b=io.BytesIO();cv=canvas.Canvas(b,pagesize=A4);cv.drawString(60,790,"TESTBRIEFBOGEN");cv.save();b.seek(0)
+        writer=PdfWriter();writer.add_page(PdfReader(b).pages[0])
+        writer.add_metadata({"/FFNDfTemplate":json.dumps(metadata)})
+        buf=io.BytesIO();writer.write(buf)
+        encoded="data:application/pdf;base64,"+base64.b64encode(buf.getvalue()).decode()
+        assert call(a.api_invoice_layout_preview_pdf,{"background_pdf":"data:application/pdf;base64,abc"})[1]==400
+        preview=ok(a.api_invoice_layout_preview_pdf,{"background_pdf":encoded}).body
+        assert preview["layout"]["background_pdf"]==encoded
+        assert not ok(a.api_invoice_layout_get).body["layout"]["background_pdf"]
+        assert ok(a.api_invoice_layout_put,preview).body["layout"]["background_pdf"]==encoded
+        assert call(a.api_invoice_layout_put,{"layout":{"use_signature":False}})[1]==400
+        output=ok(a.api_sponsor_invoice_pdf,None,test_invoice).body
+        pdf=PdfReader(io.BytesIO(output))
+        extracted=" ".join(page.extract_text() for page in pdf.pages)
+        assert "TESTBRIEFBOGEN" in extracted
+        assert "Leistungen" in extracted and "Beschreibung" not in extracted
+        assert extracted.index("Muster <Firma>")<extracted.index("Abteilung <Test>")<extracted.index("Teststraße 2")
+        assert len(pdf.pages)==1
+        for benefit in invoice_benefits:
+            assert any(line.strip().endswith(benefit) for line in extracted.splitlines()),benefit
+        assert "nicht umsatzsteuerbar" in " ".join(extracted.split()) and "keine Umsatzsteuer ausgewiesen" in " ".join(extracted.split())
+        assert extracted.index("IBAN:")<extracted.index("BIC:")<extracted.index("Verwendungszweck:")<extracted.index("Fällig am:")<extracted.index("nicht umsatzsteuerbar")
+
+        assert "2027-002" not in extracted
+        assert "/FFNDfTemplate" not in pdf.metadata
+        assert ok(a.api_sponsor_invoice,None,test_invoice).body.startswith(b"%PDF-")
+        req.args=Args(html="1",embedded="1")
+        assert "A4" in ok(a.api_sponsor_invoice,None,test_invoice).body
+        req.args=Args(year=str(year))
+        if a.invoice_preview_available():
+            image=ok(a.api_sponsor_invoice_preview,None,test_invoice,1)
+            assert image.body.startswith(b"\xff\xd8")
+            assert image.headers["X-FFNDF-Page-Count"]=="1"
+            assert call(a.api_sponsor_invoice_preview,None,test_invoice,0)[1]==404
+            assert call(a.api_sponsor_invoice_preview,None,test_invoice,2)[1]==404
+        assert ok(a.api_invoice_layout_put,{"layout":{"background_pdf":""}}).body["layout"]["background_pdf"]==""
+        assert "A4" in ok(a.api_sponsor_invoice,None,test_invoice).body
+    old_cookies=req.cookies;req.cookies={}
+    assert call(a.api_invoice_layout_get)[1]==401
+    assert call(a.api_invoice_layout_preview_pdf,{"background_pdf":""})[1]==401
+    assert call(a.api_sponsor_invoice,None,test_invoice)[1]==401
+    assert call(a.api_sponsor_invoice_preview,None,test_invoice,1)[1]==401
+    assert call(a.api_invoice_mail_draft,None,test_invoice)[1]==401
+    assert call(a.api_mail_settings_get)[1]==401
+    req.cookies=old_cookies
+    # New salutation fields, filename and local SMTP (no real network or email).
+    assert a.invoice_greeting({"salutation_mode":"du","contact":"Maria Test"})=="Hallo Maria,"
+    assert a.invoice_greeting({"salutation_mode":"sie","contact":"Herr Test"})=="Sehr geehrter Herr Test,"
+    assert a.invoice_greeting({"salutation_mode":"du","contact":""})=="Sehr geehrte Damen und Herren,"
+    assert a.invoice_filename({"year":2026,"invoice_date":"2026-12-30","company":"Muster / Ä GmbH"}, {})=="2026-12-30 Rechnung Sponsoring FFNDF 2026 - Muster - Ä GmbH.pdf"
+    assert call(a.api_sponsor_create,{"year":year,"company":"Test","salutation_mode":"invalid"})[1]==400
+    with a.db_connect() as conn:
+        conn.execute("UPDATE sponsors SET salutation_mode='du',contact='Maria Test',invoice_salutation='',email='sponsor@example.invalid' WHERE id=?",(test_invoice,))
+    draft=ok(a.api_invoice_mail_draft,None,test_invoice).body["draft"]
+    assert draft["recipient"]=="sponsor@example.invalid" and "Hallo Maria," in draft["body"] and "deine Unterstützung" in draft["body"]
+    assert not draft["configured"] and draft["filename"].endswith(" - Muster -Firma-.pdf")
+    assert call(a.api_invoice_mail_send,{"recipient":draft["recipient"],"subject":draft["subject"],"body":draft["body"]},test_invoice)[1]==400
+    ok(a.api_mail_settings_put,{"host":"smtp.example.invalid","port":587,"security":"starttls","sender":"ff@example.invalid","sender_name":"Test Feuerwehr","username":"ff@example.invalid","password":"mock-private-password","signature":"Testsignatur"})
+    mail_config=ok(a.api_mail_settings_get).body
+    assert mail_config["configured"] and "password" not in mail_config["settings"]
+    draft=ok(a.api_invoice_mail_draft,None,test_invoice).body["draft"]
+    assert draft["configured"] and "Testsignatur" in draft["body"]
+    if a.invoice_pdf_available():
+        sent=[]
+        class MockSMTP:
+            def __init__(self,*args,**kwargs):pass
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def ehlo(self):pass
+            def starttls(self,context): assert context.check_hostname
+            def login(self,username,password): assert username=="ff@example.invalid" and password=="mock-private-password"
+            def send_message(self,msg):sent.append(msg);return {}
+        a.smtplib.SMTP=MockSMTP
+        assert call(a.api_invoice_mail_send,{"recipient":"test@example.invalid\nBCC: x@example.invalid","subject":"Test","body":"Test"},test_invoice)[1]==400
+        assert not sent
+        ok(a.api_invoice_mail_send,{"recipient":draft["recipient"],"subject":draft["subject"],"body":draft["body"]},test_invoice)
+        assert len(sent)==1 and sent[0]["To"]==draft["recipient"]
+        attachment=list(sent[0].iter_attachments())[0]
+        assert attachment.get_filename()==draft["filename"] and attachment.get_payload(decode=True).startswith(b"%PDF-")
+    print("OK: Du/Sie, Dateiname, SMTP-Konfiguration ohne Passwort-Rückgabe, Entwurf und simulierte PDF-E-Mail.")
+    print("OK: Private Rechnungsvorlage, Bildvalidierung, Rechnungsanrede, Druckansicht/PDF und bestehende Rechnungsnummer.")
+    req.args=Args()
+    system=ok(a.api_system).body
+    assert system["installed"]=="2.3.8" and len(system["history"])==16
+    req.args=Args(check="1")
+    class MockRelease:
+        def __enter__(self): return self
+        def __exit__(self,*args): pass
+        def read(self,n): return b'{"version":"2.3.9","released_at":"2026-12-29","history":[{"version":"2.3.9","date":"2026-12-29","changes":["Test"]}]}'
+    a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
+    remote=ok(a.api_system).body
+    assert remote["update_available"] and remote["latest"]=="2.3.9"
+    def unavailable(*args,**kwargs): raise OSError("offline")
+    a.urllib.request.urlopen=unavailable
+    offline=ok(a.api_system).body
+    assert offline["check_error"] and offline["installed"]=="2.3.8"
+    print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
+    print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
+    print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")
+    print('OK: SQLite-Schema, Registrierung/Login, Sponsoring, Teil-/Vollzahlung, Werbeleistungen, Rechnungsnummer, Geld-/Sachspenden, Export, Jahresübernahme, Wiederstart.')

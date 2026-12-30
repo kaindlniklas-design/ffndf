@@ -1,0 +1,9 @@
+.env
+.env.*
+data/
+backups/
+__pycache__/
+*.sqlite3
+*.sqlite3-*
+*.bak-*
+*.pyc

@@ -1,0 +1,143 @@
+# FF Niederndorf – Sponsoring & Spenden, Version 2.3.8
+
+Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
+Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
+aus der bestehenden ffndf-App übernommen. Beträge und Werbeleistungen lassen sich im Eintrag anpassen.
+
+## Enthalten
+
+- Jahresübersicht: zugesagte Beträge, tatsächliche Geldeingänge, offene Beträge.
+- Sponsoren: kompakte, aufklappbare Liste ohne seitliches Scrollen; Kontaktdaten, Paket, Status, Teilzahlungen (kumuliert), letzte Zahlung, Fälligkeit, Werbeleistungs-Checkliste, Notizen.
+- Spenden: Geldspenden (auch Teilzahlungen) und Sachspenden mit getrenntem Schätzwert, anonyme Spenden, Zweck, Zahlung/Gegenstand, Dankstatus.
+- Offene Aufgaben: Zahlungszusagen, Leistungen, Spendenzusagen, ausstehender Dank. Unter **Druckdaten & Werbeleistungen** Leistung auswählen und Sponsor direkt als erledigt markieren; abgesagte Sponsorings werden ausgeschlossen. Optional nur zugesagte oder offene Einträge anzeigen.
+- Sponsorlogo: manuelles Häkchen (auch für extern vorhandene Dateien), Datei hochladen/ersetzen/entfernen und herunterladen. PNG, JPG, WebP, PDF, SVG, EPS und AI (PDF-/EPS-basiert), bis 10 MiB. Dateiinhalte werden ausschließlich als Download ausgeliefert und in SQLite gespeichert; Sicherungen können entsprechend größer werden. Tatsächlich gespeicherte Dateien werden bei Jahresübernahme wiederverwendet, manuelle Logo-Häkchen ohne Datei nicht.
+- Druckbare Rechnungen und Zahlungs-/Empfangsbestätigungen, Jahresübersicht sowie CSV-Export.
+- CSV-Export und Jahresübernahme der Sponsor-Stammdaten ohne Zahlungs- oder Rechnungshistorie über das Drei-Punkte-Menü neben dem Statusfilter. Zieljahr vorher unter Fest & Sponsoring speichern; bei der Übernahme werden Preis und Standardleistungen des Zieljahres verwendet.
+- Fest & Sponsoring: jährliche Festdaten, Programm, Sponsoring-Fristen, Werbeleistungskatalog, Paketpreise und Paket-Zuordnung pflegen. Vorlagen eines anderen Jahres laden, ohne Festtermine zu übernehmen.
+- Vereinbarte Gegenleistungen im Sponsorendialog per Checkbox auswählen, Zusatzleistungen über einen Eingabedialog individuell ergänzen und mit dem Sponsor speichern. Paketwahl lädt Jahresvorlagen; bestehende Vereinbarungen werden durch Speichern der Jahresvorlagen nicht verändert.
+- Bei der ersten Aktualisierung wird eine separate Tabelle fest_years angelegt. Bestehende Sponsor- und Spendeneinträge bleiben unverändert.
+- Geschützter Login mit Einrichtungscode, maximal zwei Konten wie bisher, Admin-Einstellungen.
+- SQLite-Datenbank, tägliche lokale Datensicherung (30 Tage), eigener systemd-Dienst.
+
+## Installation (Raspberry Pi OS / Debian, systemd)
+
+1. Das Installationspaket in einem eigenen Verzeichnis entpacken.
+2. Als normaler Benutzer in dieses Verzeichnis wechseln und `bash install.sh` ausführen.
+   Das Skript benötigt sudo nur für systemd, nicht für die App-Daten.
+   Es setzt systemweit verfügbares Flask und Waitress voraus. Die vorhandene
+   LagerPilot-/Mein-Zuhause-Installation wird nicht geändert.
+3. Der App-Dienst ist nur lokal gebunden und verwendet sichere HTTPS-Cookies.
+   Für den Zugriff einen privaten, authentifizierten HTTPS-Zugang einrichten,
+   ohne bestehende Dienste zu überschreiben.
+4. Einen neuen Benutzer mit dem lokal gespeicherten Einrichtungscode anlegen
+   (min. 12 Zeichen Passwort). Den Code und die konkrete Serveradresse
+   vertraulich behandeln. Keine Zugangsdaten in GitHub speichern.
+5. In Einstellungen Organisationsanschrift, Bankverbindung, Rechnungshinweis
+   sowie Zahlungsziel kontrollieren und eintragen.
+
+## Rechnungen im Feuerwehr-Briefdesign
+
+Unter Einstellungen → Rechnungsvorlage kann ein Administrator eine private
+JSON-Vorlage oder eine speziell vorbereitete, leere A4-PDF-Vorlage importieren
+oder die Daten und Bilder manuell ergänzen.
+Die PDF enthält nur die festen Bestandteile und hinterlegte private FFNDf-
+Vorlageneinstellungen. Eine beliebige ausgefüllte Rechnung ist keine Vorlage.
+Bei PDF-Import bleiben die festen Bestandteile unverändert; für Änderungen
+die PDF-Vorlage entfernen und gegebenenfalls ersetzen. Bei längeren Rechnungen
+wird das flexible Layout mit den importierten Bildern verwendet. Logo und
+Unterschrift (JPG/PNG, maximal 300 KB pro Bild) verbleiben in der lokalen
+SQLite-Datenbank und werden mitgesichert; keine privaten Vorlagen in GitHub
+hochladen. Eine Unterschrift nur mit entsprechender Freigabe aktivieren.
+Absender, Bankdaten, Kontakt und Zahlungsbedingungen vor der Verwendung prüfen.
+Die Rechnung zeigt IBAN/BIC sowie Verwendungszweck/Fälligkeit in zwei Spalten.
+Darunter steht der gespeicherte Steuerhinweis separat und in kleinerer Schrift.
+
+Im Sponsor die optionale Rechnungsanrede sowie bei Bedarf den Adresszusatz eintragen und die Rechnung öffnen.
+Der Adresszusatz steht als separate Zeile vor der Straßenadresse und wird bei der Jahresübernahme und beim CSV-Export berücksichtigt.
+Werbepaket und Zwischensumme stehen oben bündig; die Spalte Leistungen
+listet jede tatsächlich vereinbarte Leistung einzeln auf, etwas eingerückt unter der Überschrift.
+Die Vorschau öffnet innerhalb der App mit einem Schließen-X oben rechts.
+Mit Poppler wird die gesamte A4-Seite an den verfügbaren Bildschirm angepasst.
+Mit +/− vergrößern und verkleinern; „Ganze Seite“ stellt die Einpassung wieder her.
+Bei mehreren Seiten stehen Pfeile zur Seitennavigation zur Verfügung.
+PDF speichern oder bei fehlendem PDF-Paket die responsive HTML-Druckansicht verwenden.
+Unter Einstellungen → Organisation & Rechnungen den Umsatzsteuerhinweis
+prüfen und bei Bedarf anpassen. Standardmäßig wird die Rechnungsnummer im
+Dokument nicht angezeigt; die Anzeige lässt sich dort wieder einschalten.
+Sie bleibt intern erhalten. Ob das Ausblenden und der Umsatzsteuerhinweis im
+Einzelfall zulässig sind, muss die Organisation vor Verwendung prüfen.
+Vorhandene Rechnungsnummern werden weiterverwendet. Die Ausgabe basiert auf
+den aktuell gespeicherten Sponsordaten und der aktuellen Vorlage; ausgestellte
+Rechnungen separat archivieren. Die App sendet Rechnungen nicht automatisch.
+
+Für A4-PDF-Download und Ganzseitenvorschau auf dem Pi die Systempakete installieren:
+
+```bash
+sudo apt-get install -y python3-reportlab python3-pypdf fonts-crosextra-carlito poppler-utils
+```
+
+Ohne ReportLab oder Poppler steht die HTML-Druckansicht bereit. Carlito ähnelt der metrischen
+Schrift der Vorlage; ohne sie wird Helvetica verwendet.
+
+## Daten und Betrieb
+
+- App: ~/ffndf-pi/
+- Datenbank: ~/ffndf-pi/data/ffndf.sqlite3
+- Konfiguration: ~/ffndf-pi/.env (privat)
+- Backup: ~/ffndf-pi/backups/
+- Dienst: ffndf.service
+- Prüfen: `systemctl status ffndf.service`
+- Protokoll: `sudo journalctl -u ffndf.service -n 50 --no-pager`
+- Manuelle Sicherung: `sudo systemctl start ffndf-backup.service`
+
+Das Installationsskript erstellt bei vorhandener App-Datenbank eine Sicherung,
+bevor es die Programmdateien ersetzt. Zur Wiederherstellung Dienst stoppen,
+Sicherung prüfen und kopieren; bestehende Datenbank vorher separat aufbewahren.
+Eine SD-Karte kann ausfallen: regelmäßig die Sicherungen zusätzlich verschlüsselt
+auf ein externes Medium übertragen.
+
+## Hinweise zum Stand
+
+Neue lokale Datenbank ist zunächst leer. Früher gespeicherte Sponsorendaten aus
+Floot/Render wurden nicht automatisch übernommen. Keine echten Spenderdaten in
+die separate Browser-Testversion eingeben.
+Dies ist ein Verwaltungswerkzeug mit kumulierten Teilzahlungen, keine
+revisionssichere Buchhaltung und keine Bankanbindung. Es gibt keine automatische
+Spendenmeldung, keine automatische E-Mail oder steuerrechtliche Spendenbestätigung.
+Druckdokumente und der Rechnungshinweis müssen vor produktivem Einsatz
+entsprechend der Organisation geprüft werden. Keine Sponsorendaten öffentlich
+freigeben; Zugriff nach Bedarf mit dem Berechtigungskonzept der Feuerwehr abstimmen.
+Der Jahresfilter basiert auf dem zugeordneten Bezugsjahr, nicht auf einer
+separaten chronologischen Buchungsliste.
+
+Lokaler SQLite-Logiktest: `python3 test_sqlite.py` (verwendet ein temporäres
+Verzeichnis und simuliert Flask-Transport). Vor produktiver Nutzung den echten
+Dienst und den Browserzugriff testen.
+
+## GitHub-Updates
+
+Der Raspberry-Pi-Zweig ist `pi` im Repository `kaindlniklas-design/ffndf`.
+Unter Einstellungen → System & Updates wird der dort veröffentlichte Versionsstand
+geprüft, die Versionshistorie angezeigt und der Installationsbefehl bereitgestellt.
+Es werden keine Sponsor- oder Spenderdaten an GitHub gesendet.
+
+Erste Installation aus GitHub und spätere Updates (idempotenter Befehl für Termius):
+
+```bash
+repo="$HOME/ffndf-main-repo"; if [ -d "$repo/.git" ]; then git -C "$repo" pull --ff-only origin main; else git clone --single-branch --branch main https://github.com/kaindlniklas-design/ffndf.git "$repo"; fi && bash "$repo/install.sh"
+```
+
+Der Setup-Code und die SQLite-Datenbank liegen ausschließlich lokal. Die App
+installiert Updates nicht selbst mit Root-Rechten; der Administrator bestätigt
+den Installationsbefehl in Termius. Der bestehende Dienst ffndf wird dabei neu
+gestartet, Mein Zuhause bleibt unberührt.
+
+
+## 2.3.8 – E-Mail und Updates direkt in der App
+
+- Im Sponsor Kontakt und Ansprache (Du/Sie) auswählen; persönliche Rechnungsanrede bleibt optional.
+- Rechnung öffnen → E-Mail. Empfänger, Betreff und Nachricht prüfen/ändern, PDF-Anhang wird automatisch erzeugt. Ohne SMTP-Einrichtung kein Versand. Der Mailserver muss die Absenderadresse erlauben. Bei unbestätigtem Versand vor erneuter Sendung das Postfach prüfen.
+- Als Admin unter Einstellungen → E-Mail-Versand: SMTP-Host, Port (587 STARTTLS oder 465 SSL/TLS), Benutzername, Passwort/App-Passwort, Absender und optional Signatur speichern. Kein Klartexttransport; Passwort bleibt in der lokalen SQLite-Datenbank und deren privaten Sicherungen, nie in GitHub oder API-Antworten. Nicht in ungeschützte Sicherungen exportieren.
+- Einmalig install.sh aus main über Termius ausführen. Das legt zusätzlich die eigenen root-geschützten FFNDf-Update-Dienste an. Keine Änderung der anderen Raspberry-Pi-Dienste.
+- Anschließend im Adminbereich System & Updates → Updates suchen → Update installieren. Nur offizielle neuere Versionen aus main; kompatible Programmdateien werden vorab geprüft, die SQLite-Datenbank und vorige Programmdateien gesichert. Währenddessen ist die App vorübergehend schreibgeschützt. Bei fehlgeschlagener Gesundheitsprüfung wird die vorherige Version wiederhergestellt.
+- System-/Abhängigkeitsänderungen (und Änderungen am root-geschützten Update-Worker) erfordern weiterhin den manuellen Installer. Bei Stromausfall oder einem fehlgeschlagenen Rückrollvorgang die privaten Sicherungen nicht löschen; im Zweifel Dienststatus und Journal über Termius prüfen.

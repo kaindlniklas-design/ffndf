@@ -1,0 +1,151 @@
+{
+  "version": "2.3.8",
+  "released_at": "2026-12-30",
+  "history": [
+    {
+      "version": "2.3.8",
+      "date": "2026-12-30",
+      "changes": [
+        "Rechnungsdatum rechtsbündig und Leistungsaufzählung weiter eingerückt.",
+        "PDF-Dateiname mit Rechnungsdatum, Festjahr und Firmenname.",
+        "Du-/Sie-Ansprache je Sponsor mit formeller Standardanrede ohne Ansprechpartner.",
+        "E-Mail-Entwurf mit Empfänger, Betreff, Anrede, Signatur und PDF-Anhang direkt in der Rechnungsvorschau. SMTP einmalig einrichten; Versand erst nach Bestätigung.",
+        "Updates auf main; einmalige Termius-Einrichtung für Installation in System & Updates mit Datenbanksicherung, Neustart und Wiederherstellung bei Fehlern."
+      ]
+    },
+    {
+      "version": "2.3.7",
+      "date": "2026-12-30",
+      "changes": [
+        "Kompakter Rechnungsschluss: IBAN und BIC sowie Verwendungszweck und Fälligkeit nebeneinander; Kontoinhaber in eigener Zeile. Umsatzsteuerhinweis darunter separat, in etwas kleinerer Schrift.",
+        "Gilt für PDF und HTML-Druckansicht; Bankdaten, Zahlungsbedingungen und gespeicherter Steuerhinweis bleiben unverändert."
+      ]
+    },
+    {
+      "version": "2.3.6",
+      "date": "2026-12-30",
+      "changes": [
+        "Optionaler Adresszusatz pro Sponsor; erscheint im Empfängerblock der Rechnung und Zahlungsbestätigung, in den Kontaktdetails, im CSV-Export und wird bei Jahresübernahme mitgeführt.",
+        "Zusatzleistungen über einen kompakten Eingabedialog hinzufügen; der Sponsorendialog bleibt geöffnet und die Vereinbarung wird mit dem Sponsor gespeichert.",
+        "Datum des letzten Zahlungseingangs verständlicher beschriftet und erklärt. Bestehende Zahlungslogik unverändert."
+      ]
+    },
+    {
+      "version": "2.3.5",
+      "date": "2026-12-30",
+      "changes": [
+        "Leistungsaufzählung auf der Rechnung um rund 9 mm nach rechts eingerückt, damit sie besser unter der Spaltenüberschrift steht. Aufzählung bleibt linksbündig."
+      ]
+    },
+    {
+      "version": "2.3.4",
+      "date": "2026-12-30",
+      "changes": [
+        "Rechnungsposition: Werbepaket und Preis stehen oben bündig zur ersten Leistung.",
+        "Spalte Beschreibung in Leistungen umbenannt; vereinbarte Leistungen werden einzeln mit Aufzählungszeichen dargestellt, auch in PDF und HTML-Druckansicht."
+      ]
+    },
+    {
+      "version": "2.3.3",
+      "date": "2026-12-30",
+      "changes": [
+        "Rechnungsvorschau zeigt die vollständige A4-Seite formatfüllend ohne abgeschnittene Ränder; Vergrößern, Verkleinern und Zurück zur Ganzseitenansicht.",
+        "Seitennavigation bei mehrseitigen Rechnungen; PDF-Download unverändert als A4-PDF.",
+        "Neuer bearbeitbarer Umsatzsteuerhinweis; bisheriger Standardtext wird automatisch ersetzt, eigene Einstellungen bleiben erhalten."
+      ]
+    },
+    {
+      "version": "2.3.2",
+      "date": "2026-12-30",
+      "changes": [
+        "Rechnung öffnet in einer Vorschau innerhalb der App mit dauerhaft sichtbarem Schließen-X, PDF-Download und Druckalternative.",
+        "Rechnungsnummer standardmäßig im Dokument ausgeblendet; optional in den Organisationseinstellungen wieder anzeigen. Interne Rechnungszuordnung bleibt bestehen.",
+        "Bearbeitbarer Umsatzsteuerhinweis standardmäßig auf Rechnungen ergänzt; vorhandene eigene Hinweise bleiben erhalten."
+      ]
+    },
+    {
+      "version": "2.3.1",
+      "date": "2026-12-30",
+      "changes": [
+        "Vorbereitete private A4-PDF-Rechnungsvorlage direkt in den Einstellungen importieren.",
+        "Originalbriefkopf, feste Kontaktdaten, Unterschrift und Fußzeile bleiben unverändert; die App füllt die freien Bereiche mit Rechnungsdaten.",
+        "PDF-Rechnungsansicht direkt aus der Vorlage; bei langen Rechnungen flexibles Layout mit denselben Bildern. Bestehende JSON-Vorlagen bleiben kompatibel."
+      ]
+    },
+    {
+      "version": "2.3.0",
+      "date": "2026-12-30",
+      "changes": [
+        "Neue A4-Sponsoringrechnung im Feuerwehr-Briefdesign: Empfänger, Ansprechpartner, Rechnungsnummer, Werbepaket, Gegenleistungen, Betrag und Bankdaten.",
+        "Private Rechnungsvorlage mit Absenderdaten, Logo, Kommandantenkontakt und optionaler Unterschrift unter Einstellungen importieren und bearbeiten.",
+        "Individuelle Rechnungsanrede pro Sponsor; direkter PDF-Download mit installiertem ReportLab und Druckansicht als Alternative.",
+        "Vorhandene Sponsoren, Zahlungen und Rechnungsnummern bleiben erhalten."
+      ]
+    },
+    {
+      "version": "2.2.0",
+      "date": "2026-12-30",
+      "changes": [
+        "Logo vorhanden manuell markieren; Logo-Datei pro Sponsor hochladen, herunterladen, ersetzen und entfernen (bis 10 MB, auch Vektordateien).",
+        "Druckdaten & Werbeleistungen unter Aufgaben: Leistung auswählen, zugehörige Sponsoren mit Logo-Status anzeigen und Erledigung direkt abhaken. Häkchen werden im Sponsor gespeichert.",
+        "Logo-Dateien bleiben privat in der SQLite-Datenbank und werden mitgesichert; beim Jahreswechsel werden vorhandene Dateien ohne Datenverdopplung wiederverwendet."
+      ]
+    },
+    {
+      "version": "2.1.0",
+      "date": "2026-12-29",
+      "changes": [
+        "Neuer Bereich Fest & Sponsoring: Festname, Ort, Datum, Uhrzeiten, Ansprechpartner, Programm und Sponsoring-Fristen je Jahr speichern.",
+        "Jahresbezogener Werbeleistungskatalog sowie Preise und Standardleistungen für Bronze, Silber und Gold. Paketvorlagen aus anderen Jahren übernehmen.",
+        "Vereinbarte Gegenleistungen bei Sponsoren per Checkbox individuell auswählen; beim Paketwechsel werden die Jahresvorlagen vorgewählt. Erledigte Leistungen bleiben separat.",
+        "Jahresübernahme verwendet nach Bestätigung die Paketvorlagen des Zieljahres. Bereits gespeicherte Sponsorvereinbarungen werden nicht verändert.",
+        "Kompakte Navigation mit sechs Bereichen; mobiles Abmelden in Einstellungen."
+      ]
+    },
+    {
+      "version": "2.0.4",
+      "date": "2026-12-29",
+      "changes": [
+        "Sponsorenliste auf iPhone, Tablet und Desktop als kompakte aufklappbare Liste ohne horizontales Scrollen.",
+        "Paket, Betrag und Zahlungsstatus direkt unter dem Firmennamen; Antippen öffnet Kontaktdaten, Zahlungen, Rechnungsdaten, Werbeleistungen und Notizen.",
+        "Kompakte Such- und Filterleiste: CSV-Export und Jahresübernahme im Drei-Punkte-Menü, doppelten Sponsor-Button entfernt.",
+        "Bestehende Sponsorendaten und Bearbeitungsfunktionen bleiben unverändert."
+      ]
+    },
+    {
+      "version": "2.0.3",
+      "date": "2026-12-28",
+      "changes": [
+        "Installer erkennt den eigenen bereits laufenden FFNDf-Dienst auch bei geschützten systemd-Dateien.",
+        "Port 8081 bleibt vor fremden Diensten geschützt; Benutzer und Arbeitsverzeichnis werden geprüft.",
+        "Berechtigungen der öffentlichen systemd-Dienstdateien korrigiert; Einrichtungscode und Datenbank bleiben privat."
+      ]
+    },
+    {
+      "version": "2.0.2",
+      "date": "2026-12-28",
+      "changes": [
+        "System & Updates in den Einstellungen: installierte Version, Updateprüfung und Versionshistorie.",
+        "GitHub-Update-Kanal für den Raspberry Pi; Installationsbefehl zum Kopieren.",
+        "Vor Updates automatische Sicherung der vorhandenen Datenbank."
+      ]
+    },
+    {
+      "version": "2.0.1",
+      "date": "2026-12-28",
+      "changes": [
+        "Mobile Breiten von Navigation, Kopfzeile, Karten und Formularen korrigiert.",
+        "Horizontales Scrollen auf breite Tabellen beschränkt."
+      ]
+    },
+    {
+      "version": "2.0.0",
+      "date": "2026-12-28",
+      "changes": [
+        "Eigenständige Raspberry-Pi-App mit SQLite, Login und täglicher Datensicherung.",
+        "Sponsoring, Geld- und Sachspenden und gemeinsame Jahresübersicht.",
+        "Rechnungen, Teilzahlungen, Werbeleistungs-Checkliste und offene Aufgaben."
+      ]
+    }
+  ]
+}

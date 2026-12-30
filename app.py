@@ -1,19 +1,43 @@
+import base64
+import binascii
+import html
 import csv
 import io
 import json
 import os
 import secrets
+import shutil
+import subprocess
+import re
+import urllib.request
+import smtplib
+import ssl
+import fcntl
+from email.message import EmailMessage
+from email.headerregistry import Address
+from urllib.parse import quote
+from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 
-import bcrypt
-import psycopg
-from psycopg.rows import dict_row
+import sqlite3
+import hashlib
+from pathlib import Path
 from flask import Flask, Response, jsonify, request
 
 app = Flask(__name__)
+LOGO_MAX_BYTES = 10 * 1024 * 1024
+JSON_MAX_BYTES = 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = LOGO_MAX_BYTES + JSON_MAX_BYTES
+app.config["MAX_FORM_MEMORY_SIZE"] = JSON_MAX_BYTES
+DB_PATH = Path(os.environ.get("FFNDF_DB", str(Path(__file__).parent / "data" / "ffndf.sqlite3"))).resolve()
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "")
+APP_VERSION = "2.3.8"
+OLD_TAX_NOTE = "Für diese Leistung besteht keine Umsatzsteuerpflicht. Es wird keine Umsatzsteuer verrechnet."
+DEFAULT_TAX_NOTE = ("Die Freiwillige Feuerwehr Niederndorf ist eine Körperschaft öffentlichen Rechts. "
+                    "Die gegenständliche Leistung ist gemäß § 2 Abs. 3 UStG 1994 nicht umsatzsteuerbar. "
+                    "Es wird daher keine Umsatzsteuer ausgewiesen.")
+RELEASE_URL = "https://raw.githubusercontent.com/kaindlniklas-design/ffndf/main/RELEASE.json"
 SESSION_DAYS = 30
 PACKAGES = {"Bronze": 125.0, "Silber": 150.0, "Gold": 300.0}
 PACKAGE_BENEFITS = {
@@ -24,142 +48,146 @@ PACKAGE_BENEFITS = {
 STATUSES = ["Noch nicht kontaktiert", "Angefragt", "Zugesagt", "Abgesagt", "Nachfassen"]
 
 
+class DBcursor(sqlite3.Cursor):
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        self.close()
+
+
+class DBconnection(sqlite3.Connection):
+    def cursor(self):
+        return super().cursor(factory=DBcursor)
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
+sqlite3.register_adapter(Decimal, lambda d: str(d))
+sqlite3.register_adapter(date, lambda d: d.isoformat())
+sqlite3.register_adapter(datetime, lambda d: d.astimezone(timezone.utc).isoformat(sep=" ", timespec="seconds"))
+
+
+def dict_row(cursor, row):
+    return {col[0]: value for col, value in zip(cursor.description, row)}
+
+
 def db_connect():
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL fehlt")
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
-
-
-def json_env(name, default):
-    raw = os.environ.get(name)
-    if not raw:
-        return default
-    try:
-        return json.loads(raw)
-    except Exception:
-        return default
+    DB_PATH.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=20, factory=DBconnection)
+    conn.row_factory = dict_row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 20000")
+    return conn
 
 
 def init_db():
     with db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS users (
-                    id BIGSERIAL PRIMARY KEY,
-                    display_name TEXT NOT NULL,
-                    email TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL,
-                    role TEXT NOT NULL DEFAULT 'user',
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-                );
-                CREATE TABLE IF NOT EXISTS sessions (
-                    id TEXT PRIMARY KEY,
-                    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    expires_at TIMESTAMPTZ NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS sponsors (
-                    id BIGSERIAL PRIMARY KEY,
-                    year INTEGER NOT NULL,
-                    company TEXT NOT NULL,
-                    contact TEXT NOT NULL DEFAULT '',
-                    phone TEXT NOT NULL DEFAULT '',
-                    email TEXT NOT NULL DEFAULT '',
-                    address TEXT NOT NULL DEFAULT '',
-                    package TEXT NOT NULL DEFAULT 'Bronze',
-                    amount NUMERIC(10,2) NOT NULL DEFAULT 125,
-                    status TEXT NOT NULL DEFAULT 'Noch nicht kontaktiert',
-                    paid BOOLEAN NOT NULL DEFAULT FALSE,
-                    payment_date DATE,
-                    invoice_number TEXT NOT NULL DEFAULT '',
-                    invoice_date DATE,
-                    due_date DATE,
-                    benefits TEXT NOT NULL DEFAULT '',
-                    notes TEXT NOT NULL DEFAULT '',
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    updated_by TEXT NOT NULL DEFAULT ''
-                );
-                CREATE INDEX IF NOT EXISTS sponsors_year_idx ON sponsors(year);
-                CREATE INDEX IF NOT EXISTS sponsors_company_idx ON sponsors(company);
-                CREATE TABLE IF NOT EXISTS app_settings (
-                    id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-                    organization TEXT NOT NULL DEFAULT 'Feuerwehr Niederndorf',
-                    event_name TEXT NOT NULL DEFAULT 'Jährliches Feuerwehrfest',
-                    address TEXT NOT NULL DEFAULT '',
-                    email TEXT NOT NULL DEFAULT '',
-                    phone TEXT NOT NULL DEFAULT '',
-                    iban TEXT NOT NULL DEFAULT '',
-                    bic TEXT NOT NULL DEFAULT '',
-                    bank TEXT NOT NULL DEFAULT '',
-                    invoice_prefix TEXT NOT NULL DEFAULT '',
-                    tax_note TEXT NOT NULL DEFAULT '',
-                    default_due_days INTEGER NOT NULL DEFAULT 14
-                );
-            """)
-            cur.execute("SELECT COUNT(*) AS c FROM app_settings")
-            if cur.fetchone()["c"] == 0:
-                cur.execute(
-                    "INSERT INTO app_settings (id, invoice_prefix) VALUES (1, %s)",
-                    (str(date.today().year),),
-                )
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, display_name TEXT NOT NULL, email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS login_attempts (email TEXT NOT NULL, attempted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE INDEX IF NOT EXISTS login_attempts_idx ON login_attempts(email, attempted_at);
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, expires_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sponsors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, year INTEGER NOT NULL, company TEXT NOT NULL,
+            contact TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '',
+            address TEXT NOT NULL DEFAULT '', package TEXT NOT NULL DEFAULT 'Bronze', amount NUMERIC NOT NULL DEFAULT 125,
+            status TEXT NOT NULL DEFAULT 'Noch nicht kontaktiert', paid INTEGER NOT NULL DEFAULT 0,
+            payment_date TEXT, invoice_number TEXT NOT NULL DEFAULT '', invoice_date TEXT, due_date TEXT,
+            benefits TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_by TEXT NOT NULL DEFAULT '', received_amount NUMERIC, completed_benefits TEXT NOT NULL DEFAULT '[]', logo_received INTEGER NOT NULL DEFAULT 0, invoice_salutation TEXT NOT NULL DEFAULT '', address_addition TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS sponsors_year_idx ON sponsors(year);
+        CREATE TABLE IF NOT EXISTS logo_assets (
+            digest TEXT PRIMARY KEY, content BLOB NOT NULL, size INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sponsor_logos (
+            sponsor_id INTEGER PRIMARY KEY REFERENCES sponsors(id) ON DELETE CASCADE,
+            digest TEXT NOT NULL REFERENCES logo_assets(digest),
+            filename TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS sponsor_logos_digest_idx ON sponsor_logos(digest);
+        CREATE TABLE IF NOT EXISTS donations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, year INTEGER NOT NULL, donor TEXT NOT NULL DEFAULT '',
+            contact TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'Geldspende',
+            purpose TEXT NOT NULL DEFAULT '', amount NUMERIC NOT NULL DEFAULT 0, received_amount NUMERIC NOT NULL DEFAULT 0,
+            received INTEGER NOT NULL DEFAULT 0, donation_date TEXT, method TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+            thanked INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_by TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS donations_year_idx ON donations(year);
+        CREATE TABLE IF NOT EXISTS fest_years (
+            year INTEGER PRIMARY KEY CHECK(year BETWEEN 2000 AND 2100),
+            config TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS invoice_layout (
+            id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS app_settings (
+            id INTEGER PRIMARY KEY CHECK(id=1), organization TEXT NOT NULL DEFAULT 'Feuerwehr Niederndorf',
+            event_name TEXT NOT NULL DEFAULT 'Jährliches Feuerwehrfest', address TEXT NOT NULL DEFAULT '',
+            email TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', iban TEXT NOT NULL DEFAULT '',
+            bic TEXT NOT NULL DEFAULT '', bank TEXT NOT NULL DEFAULT '', invoice_prefix TEXT NOT NULL DEFAULT '',
+            tax_note TEXT NOT NULL DEFAULT '', default_due_days INTEGER NOT NULL DEFAULT 14,
+            show_invoice_number INTEGER NOT NULL DEFAULT 0
+        );
+        """)
+        conn.execute("INSERT OR IGNORE INTO app_settings(id) VALUES (1)")
+        settings_columns={r["name"] for r in conn.execute("PRAGMA table_info(app_settings)")}
+        if "show_invoice_number" not in settings_columns:
+            conn.execute("ALTER TABLE app_settings ADD COLUMN show_invoice_number INTEGER NOT NULL DEFAULT 0")
+        # Replace the previous built-in notice; preserve any individually edited note.
+        conn.execute("UPDATE app_settings SET tax_note=? WHERE TRIM(tax_note) IN ('',?)",
+                     (DEFAULT_TAX_NOTE,OLD_TAX_NOTE))
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(sponsors)")}
+        if "received_amount" not in columns:
+            conn.execute("ALTER TABLE sponsors ADD COLUMN received_amount NUMERIC")
+        if "completed_benefits" not in columns:
+            conn.execute("ALTER TABLE sponsors ADD COLUMN completed_benefits TEXT NOT NULL DEFAULT '[]'")
+        if "logo_received" not in columns:
+            conn.execute("ALTER TABLE sponsors ADD COLUMN logo_received INTEGER NOT NULL DEFAULT 0")
+        if "invoice_salutation" not in columns:
+            conn.execute("ALTER TABLE sponsors ADD COLUMN invoice_salutation TEXT NOT NULL DEFAULT ''")
+        if "address_addition" not in columns:
+            conn.execute("ALTER TABLE sponsors ADD COLUMN address_addition TEXT NOT NULL DEFAULT ''")
+        if "salutation_mode" not in columns:
+            conn.execute("ALTER TABLE sponsors ADD COLUMN salutation_mode TEXT NOT NULL DEFAULT 'sie'")
+        conn.execute("CREATE TABLE IF NOT EXISTS mail_settings (id INTEGER PRIMARY KEY CHECK(id=1), config TEXT NOT NULL)")
+        # Freeze the old defaults for each existing year; never modify agreed sponsorships.
+        for row in conn.execute("SELECT year FROM sponsors UNION SELECT year FROM donations").fetchall():
+            if 2000 <= row["year"] <= 2100:
+                ensure_fest_year(conn, row["year"])
 
-            # One-time migration from the previous app, provided securely as env vars.
-            cur.execute("SELECT COUNT(*) AS c FROM users")
-            if cur.fetchone()["c"] == 0:
-                seed_user = json_env("MIGRATION_USER_JSON", None)
-                if seed_user:
-                    cur.execute(
-                        """INSERT INTO users(display_name,email,password_hash,role,created_at)
-                           VALUES (%s,%s,%s,%s,%s)""",
-                        (
-                            seed_user.get("display_name", "Admin"),
-                            seed_user["email"].lower().strip(),
-                            seed_user["password_hash"],
-                            seed_user.get("role", "admin"),
-                            seed_user.get("created_at") or datetime.now(timezone.utc),
-                        ),
-                    )
 
-            cur.execute("SELECT COUNT(*) AS c FROM sponsors")
-            if cur.fetchone()["c"] == 0:
-                for s in json_env("MIGRATION_SPONSORS_JSON", []):
-                    benefits = s.get("benefits") or PACKAGE_BENEFITS.get(s.get("package", "Bronze"), "")
-                    cur.execute(
-                        """INSERT INTO sponsors(
-                            year,company,contact,phone,email,address,package,amount,status,paid,
-                            payment_date,invoice_number,invoice_date,due_date,benefits,notes,updated_at,updated_by
-                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                        (
-                            s.get("year", date.today().year), s.get("company", ""), s.get("contact", ""),
-                            s.get("phone", ""), s.get("email", ""), s.get("address", ""),
-                            s.get("package", "Bronze"), s.get("amount", 125), s.get("status", STATUSES[0]),
-                            bool(s.get("paid")), s.get("payment_date"), s.get("invoice_number", ""),
-                            s.get("invoice_date"), s.get("due_date"), benefits, s.get("notes", ""),
-                            s.get("updated_at") or datetime.now(timezone.utc), s.get("updated_by", ""),
-                        ),
-                    )
+def hash_password(password):
+    salt=secrets.token_hex(16)
+    digest=hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),600000).hex()
+    return f"pbkdf2_sha256$600000${salt}${digest}"
 
-            seed_settings = json_env("MIGRATION_SETTINGS_JSON", None)
-            if seed_settings:
-                cur.execute(
-                    """UPDATE app_settings SET organization=%s,event_name=%s,address=%s,email=%s,phone=%s,
-                       iban=%s,bic=%s,bank=%s,invoice_prefix=%s,tax_note=%s,default_due_days=%s WHERE id=1""",
-                    (
-                        seed_settings.get("organization", "Feuerwehr Niederndorf"),
-                        seed_settings.get("event_name", "Jährliches Feuerwehrfest"),
-                        seed_settings.get("address", ""), seed_settings.get("email", ""),
-                        seed_settings.get("phone", ""), seed_settings.get("iban", ""),
-                        seed_settings.get("bic", ""), seed_settings.get("bank", ""),
-                        seed_settings.get("invoice_prefix", str(date.today().year)),
-                        seed_settings.get("tax_note", ""), int(seed_settings.get("default_due_days", 14)),
-                    ),
-                )
-        conn.commit()
+
+def verify_password(password, encoded):
+    try:
+        algorithm, rounds, salt, digest=encoded.split("$")
+        if algorithm!="pbkdf2_sha256" or int(rounds)!=600000:
+            return False
+        computed=hashlib.pbkdf2_hmac("sha256",password.encode(),bytes.fromhex(salt),int(rounds)).hex()
+        return secrets.compare_digest(computed,digest)
+    except (ValueError,TypeError):
+        return False
 
 
 def current_user():
-    token = request.cookies.get("session")
+    token = request.cookies.get("ffndf_session")
     if not token:
         return None
     with db_connect() as conn:
@@ -167,7 +195,7 @@ def current_user():
             cur.execute(
                 """SELECT u.id,u.display_name,u.email,u.role
                    FROM sessions s JOIN users u ON u.id=s.user_id
-                   WHERE s.id=%s AND s.expires_at > now()""",
+                   WHERE s.id=? AND s.expires_at > CURRENT_TIMESTAMP""",
                 (token,),
             )
             return cur.fetchone()
@@ -188,20 +216,73 @@ def sponsor_dict(row):
     d = dict(row)
     for key in ("payment_date", "invoice_date", "due_date"):
         if d.get(key):
-            d[key] = d[key].isoformat()
+            d[key] = str(d[key])
     if d.get("updated_at"):
-        d["updated_at"] = d["updated_at"].isoformat()
+        d["updated_at"] = str(d["updated_at"])
     d["amount"] = float(d.get("amount") or 0)
+    d["paid"] = bool(d["paid"])
+    d["logo_received"] = bool(d.get("logo_received") or d.get("logo_name"))
+    d["logo_name"] = d.get("logo_name") or ""
+    d["logo_size"] = d.get("logo_size") or 0
+    d["received_amount"] = float(d["received_amount"] if d.get("received_amount") is not None else (d["amount"] if d["paid"] else 0))
+    try:
+        items = json.loads(d.get("completed_benefits") or "[]")
+        d["completed_benefits"] = [x for x in items if isinstance(x,str)] if isinstance(items,list) else []
+    except (ValueError, TypeError):
+        d["completed_benefits"] = []
     return d
 
 
 def settings_dict(row):
-    return dict(row)
+    d=dict(row)
+    d["show_invoice_number"]=bool(d.get("show_invoice_number"))
+    d["tax_note"]=invoice_tax_note(d)
+    d["invoice_pdf_available"]=invoice_pdf_available()
+    d["invoice_preview_available"]=invoice_preview_available()
+    return d
+
+
+@app.before_request
+def require_json():
+    if request.path.startswith("/api/") and request.method in ("POST","PUT","PATCH","DELETE") and update_status().get("phase") in UPDATE_BUSY_PHASES:
+        return jsonify(error="Die App wird gerade aktualisiert. Bitte kurz warten."),503
+    if request.path.startswith("/api/") and request.method in ("POST","PUT","PATCH"):
+        upload = (request.mimetype == "multipart/form-data" and
+                  ((request.method == "POST" and request.path == "/api/sponsors") or
+                   (request.method == "PUT" and re.fullmatch(r"/api/sponsors/[0-9]+", request.path))))
+        if upload:
+            # Multipart is only accepted by the sponsor form, with a non-simple header.
+            if request.headers.get("X-FFNDF-Upload") != "1":
+                return jsonify(error="Ungültige Upload-Anfrage."), 403
+        elif not request.is_json:
+            return jsonify(error="JSON erforderlich"), 415
+        elif request.content_length is not None and request.content_length > JSON_MAX_BYTES:
+            return jsonify(error="Anfrage zu groß."), 413
+
+
+@app.errorhandler(413)
+def too_large(_error):
+    return jsonify(error="Datei oder Anfrage zu groß. Logos maximal 10 MB."), 413
+
+
+@app.after_request
+def no_cache(response):
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    # Only the authenticated invoice preview can be embedded, and only by this app.
+    if re.fullmatch(r"/api/sponsors/[0-9]+/invoice",request.path):
+        response.headers["X-Frame-Options"] = "SAMEORIGIN"
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+    else:
+        response.headers["X-Frame-Options"] = "DENY"
+    return response
 
 
 @app.get("/health")
 def health():
-    return jsonify(ok=True, service="Feuerwehr Niederndorf Sponsoring")
+    return jsonify(ok=True, service="FFNDf Sponsoring & Spenden", version=APP_VERSION)
 
 
 @app.get("/api/me")
@@ -216,63 +297,75 @@ def api_login():
     password = str(data.get("password", ""))
     with db_connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id,display_name,email,role,password_hash FROM users WHERE lower(email)=%s", (email,))
+            cur.execute("DELETE FROM login_attempts WHERE attempted_at < datetime('now','-15 minutes')")
+            cur.execute("SELECT count(*) AS n FROM login_attempts WHERE email=?", (email,))
+            if cur.fetchone()["n"] >= 8:
+                return jsonify(error="Zu viele Anmeldeversuche. Bitte in 15 Minuten erneut versuchen."), 429
+            cur.execute("SELECT id,display_name,email,role,password_hash FROM users WHERE lower(email)=?", (email,))
             user = cur.fetchone()
-            if not user or not bcrypt.checkpw(password.encode(), user["password_hash"].encode()):
+            if not user or len(password)>256 or not verify_password(password, user["password_hash"]):
+                cur.execute("INSERT INTO login_attempts(email) VALUES (?)", (email,))
                 return jsonify(error="E-Mail oder Passwort ist falsch"), 401
+            cur.execute("DELETE FROM login_attempts WHERE email=?", (email,))
             token = secrets.token_urlsafe(32)
             expires = datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)
-            cur.execute("DELETE FROM sessions WHERE expires_at <= now()")
-            cur.execute("INSERT INTO sessions(id,user_id,expires_at) VALUES (%s,%s,%s)", (token, user["id"], expires))
+            cur.execute("DELETE FROM sessions WHERE expires_at <= CURRENT_TIMESTAMP")
+            cur.execute("INSERT INTO sessions(id,user_id,expires_at) VALUES (?,?,?)", (token, user["id"], expires))
         conn.commit()
     resp = jsonify(user={k: user[k] for k in ("id", "display_name", "email", "role")})
-    resp.set_cookie("session", token, httponly=True, secure=True, samesite="Lax", max_age=SESSION_DAYS*86400)
+    resp.set_cookie("ffndf_session", token, httponly=True, secure=True, samesite="Lax", max_age=SESSION_DAYS*86400)
     return resp
 
 
 @app.post("/api/register")
 def api_register():
     data = request.get_json(silent=True) or {}
+    expected = os.environ.get("REGISTRATION_CODE", "")
+    supplied = str(data.get("registration_code", ""))
+    if not expected or not secrets.compare_digest(expected.encode(), supplied.encode()):
+        return jsonify(error="Registrierung nur mit einem Einrichtungscode möglich."), 403
     email = str(data.get("email", "")).lower().strip()
     display_name = str(data.get("display_name", "")).strip()
     password = str(data.get("password", ""))
-    if not email or "@" not in email or not display_name or len(password) < 8:
-        return jsonify(error="Bitte Name, gültige E-Mail und Passwort mit mindestens 8 Zeichen angeben"), 400
+    if not email or "@" not in email or not display_name or not 12 <= len(password) <= 256:
+        return jsonify(error="Bitte Name, gültige E-Mail und Passwort mit 12 bis 256 Zeichen angeben"), 400
     with db_connect() as conn:
         with conn.cursor() as cur:
+            cur.execute("BEGIN IMMEDIATE")
             cur.execute("SELECT COUNT(*) AS c FROM users")
             count = cur.fetchone()["c"]
             if count >= 2:
                 return jsonify(error="Es sind bereits zwei Benutzer angelegt"), 403
-            cur.execute("SELECT id FROM users WHERE lower(email)=%s", (email,))
+            cur.execute("SELECT id FROM users WHERE lower(email)=?", (email,))
             if cur.fetchone():
                 return jsonify(error="Diese E-Mail ist bereits registriert"), 409
             role = "admin" if count == 0 else "user"
-            pw_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+            pw_hash = hash_password(password)
             cur.execute(
-                "INSERT INTO users(display_name,email,password_hash,role) VALUES (%s,%s,%s,%s) RETURNING id,display_name,email,role",
+                "INSERT INTO users(display_name,email,password_hash,role) VALUES (?,?,?,?)",
                 (display_name, email, pw_hash, role),
             )
-            user = cur.fetchone()
+            user = dict(id=cur.lastrowid,display_name=display_name,email=email,role=role)
+            cur.execute("DELETE FROM login_attempts WHERE email=?", (email,))
             token = secrets.token_urlsafe(32)
             expires = datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)
-            cur.execute("INSERT INTO sessions(id,user_id,expires_at) VALUES (%s,%s,%s)", (token, user["id"], expires))
+            cur.execute("INSERT INTO sessions(id,user_id,expires_at) VALUES (?,?,?)", (token, user["id"], expires))
         conn.commit()
     resp = jsonify(user=user)
-    resp.set_cookie("session", token, httponly=True, secure=True, samesite="Lax", max_age=SESSION_DAYS*86400)
+    resp.set_cookie("ffndf_session", token, httponly=True, secure=True, samesite="Lax", max_age=SESSION_DAYS*86400)
     return resp
 
 
 @app.post("/api/logout")
 def api_logout():
-    token = request.cookies.get("session")
+    token = request.cookies.get("ffndf_session")
     if token:
         with db_connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("DELETE FROM sessions WHERE id=%s", (token,))
+                cur.execute("DELETE FROM sessions WHERE id=?", (token,))
             conn.commit()
     resp = jsonify(ok=True)
-    resp.delete_cookie("session")
+    resp.delete_cookie("ffndf_session", secure=True, httponly=True, samesite="Lax")
     return resp
 
 
@@ -282,24 +375,162 @@ def api_change_password():
     data = request.get_json(silent=True) or {}
     current = str(data.get("current_password", ""))
     new = str(data.get("new_password", ""))
-    if len(new) < 8:
-        return jsonify(error="Das neue Passwort muss mindestens 8 Zeichen haben"), 400
+    if not 12 <= len(new) <= 256:
+        return jsonify(error="Das neue Passwort muss 12 bis 256 Zeichen haben"), 400
     with db_connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT password_hash FROM users WHERE id=%s", (request.user["id"],))
+            cur.execute("SELECT password_hash FROM users WHERE id=?", (request.user["id"],))
             row = cur.fetchone()
-            if not row or not bcrypt.checkpw(current.encode(), row["password_hash"].encode()):
+            if not row or not verify_password(current, row["password_hash"]):
                 return jsonify(error="Aktuelles Passwort ist falsch"), 400
-            new_hash = bcrypt.hashpw(new.encode(), bcrypt.gensalt()).decode()
-            cur.execute("UPDATE users SET password_hash=%s,updated_at=now() WHERE id=%s", (new_hash, request.user["id"]))
+            new_hash = hash_password(new)
+            cur.execute("UPDATE users SET password_hash=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (new_hash, request.user["id"]))
+            cur.execute("DELETE FROM sessions WHERE user_id=? AND id<>?", (request.user["id"],request.cookies.get("ffndf_session")))
         conn.commit()
     return jsonify(ok=True)
+
+
+# Annual festival settings and package templates. Sponsor records keep their own
+# snapshots of actual price and agreed benefits, independent of these templates.
+FEST_TEXT_FIELDS = {
+    "event_name": 160, "venue": 500, "contact": 500,
+    "event_notes": 8000, "sponsoring_notes": 8000,
+}
+FEST_DATE_FIELDS = ("start_date", "end_date", "sponsor_deadline", "payment_due")
+FEST_TIME_FIELDS = ("start_time", "end_time")
+
+
+def valid_year(value):
+    if isinstance(value, bool):
+        raise ValueError("Ungültiges Jahr.")
+    try:
+        year = int(value)
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError("Ungültiges Jahr.")
+    if not 2000 <= year <= 2100 or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError("Ungültiges Jahr.")
+    return year
+
+
+def default_fest(conn):
+    row = conn.execute("SELECT event_name FROM app_settings WHERE id=1").fetchone()
+    event_name = (row["event_name"] if row else "") or "Jährliches Feuerwehrfest"
+    catalog = list(dict.fromkeys(line for lines in PACKAGE_BENEFITS.values() for line in lines.splitlines()))
+    config = {key: "" for key in (*FEST_TEXT_FIELDS, *FEST_DATE_FIELDS, *FEST_TIME_FIELDS)}
+    config.update(event_name=event_name, catalog=catalog,
+                  packages={name: {"amount": amount, "benefits": PACKAGE_BENEFITS[name].splitlines()}
+                            for name, amount in PACKAGES.items()})
+    return config
+
+
+def fest_config(conn, year):
+    row = conn.execute("SELECT config FROM fest_years WHERE year=?", (year,)).fetchone()
+    return json.loads(row["config"]) if row else default_fest(conn)
+
+
+def ensure_fest_year(conn, year):
+    if not conn.execute("SELECT 1 FROM fest_years WHERE year=?", (year,)).fetchone():
+        conn.execute("INSERT OR IGNORE INTO fest_years(year,config) VALUES (?,?)",
+                     (year, json.dumps(default_fest(conn), ensure_ascii=False)))
+
+
+def clean_fest_config(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("Ungültige Festdaten.")
+    result = {}
+    for key, limit in FEST_TEXT_FIELDS.items():
+        value = raw.get(key, "")
+        if not isinstance(value, str) or len(value) > limit:
+            raise ValueError("Festangaben sind ungültig oder zu lang.")
+        result[key] = value.strip()
+    if not result["event_name"]:
+        raise ValueError("Bitte einen Veranstaltungsnamen eingeben.")
+    for key in FEST_DATE_FIELDS:
+        value = raw.get(key, "")
+        if not isinstance(value, str) or (value and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)):
+            raise ValueError("Bitte gültige Datumsangaben eingeben.")
+        if value:
+            date.fromisoformat(value)
+        result[key] = value
+    for key in FEST_TIME_FIELDS:
+        value = raw.get(key, "")
+        if not isinstance(value, str) or (value and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value)):
+            raise ValueError("Bitte gültige Uhrzeiten eingeben.")
+        result[key] = value
+    if result["start_date"] and result["end_date"] and result["end_date"] < result["start_date"]:
+        raise ValueError("Das Festende darf nicht vor dem Festbeginn liegen.")
+    if (result["end_date"] and result["end_date"] == result["start_date"]
+            and result["start_time"] and result["end_time"] and result["end_time"] < result["start_time"]):
+        raise ValueError("Bei einem Festende nach Mitternacht bitte das Enddatum des Folgetags eingeben.")
+    catalog = raw.get("catalog")
+    if not isinstance(catalog, list) or len(catalog) > 100:
+        raise ValueError("Bitte höchstens 100 Werbeleistungen eintragen.")
+    names = []
+    for item in catalog:
+        if not isinstance(item, str) or not item.strip() or len(item.strip()) > 180 or "\n" in item or "\r" in item:
+            raise ValueError("Bitte jede Werbeleistung einzeln und mit maximal 180 Zeichen eintragen.")
+        item = item.strip()
+        if item.casefold() in {v.casefold() for v in names}:
+            raise ValueError("Werbeleistungen dürfen nicht doppelt vorkommen.")
+        names.append(item)
+    result["catalog"] = names
+    packages = raw.get("packages")
+    if not isinstance(packages, dict) or set(packages) != set(PACKAGES):
+        raise ValueError("Bitte die drei Sponsoring-Pakete vollständig einstellen.")
+    result["packages"] = {}
+    for name in PACKAGES:
+        pkg = packages[name]
+        if not isinstance(pkg, dict):
+            raise ValueError("Ungültiges Paket.")
+        benefits = pkg.get("benefits")
+        if not isinstance(benefits, list) or any(not isinstance(item, str) or item not in names for item in benefits):
+            raise ValueError("Paketleistungen müssen im Leistungskatalog enthalten sein.")
+        result["packages"][name] = {
+            "amount": float(money(pkg.get("amount"))),
+            "benefits": [item for item in names if item in benefits],
+        }
+    return result
+
+
+@app.get("/api/fest/<int:year>")
+@require_user
+def api_fest_get(year):
+    try:
+        year = valid_year(year)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    with db_connect() as conn:
+        return jsonify(year=year, config=fest_config(conn, year),
+                       saved=bool(conn.execute("SELECT 1 FROM fest_years WHERE year=?", (year,)).fetchone()))
+
+
+@app.put("/api/fest/<int:year>")
+@require_user
+def api_fest_put(year):
+    try:
+        year = valid_year(year)
+        data = clean_fest_config((request.get_json(silent=True) or {}).get("config"))
+    except (ValueError, TypeError, AttributeError) as exc:
+        return jsonify(error=str(exc)), 400
+    with db_connect() as conn:
+        conn.execute("""INSERT INTO fest_years(year,config) VALUES (?,?)
+                        ON CONFLICT(year) DO UPDATE SET config=excluded.config,updated_at=CURRENT_TIMESTAMP""",
+                     (year, json.dumps(data, ensure_ascii=False)))
+    return jsonify(ok=True, year=year, config=data, saved=True)
 
 
 @app.get("/api/packages")
 @require_user
 def api_packages():
-    return jsonify(packages=PACKAGES, benefits=PACKAGE_BENEFITS, statuses=STATUSES)
+    try:
+        year = valid_year(request.args.get("year", date.today().year))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    with db_connect() as conn:
+        config = fest_config(conn, year)
+    return jsonify(packages={name: val["amount"] for name, val in config["packages"].items()},
+                   benefits={name: "\n".join(val["benefits"]) for name, val in config["packages"].items()},
+                   catalog=config["catalog"], statuses=STATUSES)
 
 
 @app.get("/api/years")
@@ -307,12 +538,141 @@ def api_packages():
 def api_years():
     with db_connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT DISTINCT year FROM sponsors ORDER BY year DESC")
+            cur.execute("SELECT year FROM sponsors UNION SELECT year FROM donations UNION SELECT year FROM fest_years ORDER BY year DESC")
             years = [r["year"] for r in cur.fetchall()]
     current = date.today().year
     if current not in years:
         years.insert(0, current)
     return jsonify(years=years)
+
+
+# Keep uploaded art inside SQLite so that existing online backups include it.
+# Content-addressed BLOBs can be reused across years without duplicating files.
+SPONSOR_LIST_SQL = """SELECT s.*, l.filename AS logo_name, a.size AS logo_size
+                      FROM sponsors s LEFT JOIN sponsor_logos l ON l.sponsor_id=s.id
+                      LEFT JOIN logo_assets a ON a.digest=l.digest
+                      WHERE s.year=? ORDER BY lower(s.company),s.id"""
+
+def validate_logo(file):
+    # Treat artwork as opaque downloadable data; never render SVG/PDF/PS inline.
+    original = str(file.filename or "").replace("\\", "/").split("/")[-1]
+    name = "".join(c for c in original if ord(c) >= 32 and ord(c) != 127).strip()
+    if not name or len(name) > 180:
+        raise ValueError("Bitte einen gültigen Dateinamen mit höchstens 180 Zeichen wählen.")
+    ext = Path(name).suffix.lower()
+    raw = file.read(LOGO_MAX_BYTES + 1)
+    if not raw or len(raw) > LOGO_MAX_BYTES:
+        raise ValueError("Logo muss vorhanden und maximal 10 MB groß sein.")
+    checks = {
+        ".png": raw.startswith(b"\x89PNG\r\n\x1a\n"),
+        ".jpg": raw.startswith(b"\xff\xd8\xff"),
+        ".jpeg": raw.startswith(b"\xff\xd8\xff"),
+        ".webp": raw[:4] == b"RIFF" and raw[8:12] == b"WEBP",
+        ".pdf": raw.startswith(b"%PDF-"),
+        ".eps": raw.startswith(b"%!PS-Adobe"),
+        ".svg": bool(re.search(rb"<svg(?:\s|>)", raw[:65536], re.IGNORECASE)),
+        ".ai": raw.startswith((b"%PDF-", b"%!PS-Adobe")),
+    }
+    if not checks.get(ext, False):
+        raise ValueError("Bitte ein gültiges Logo als PNG, JPG, WebP, PDF, SVG, EPS oder AI hochladen.")
+    return name, hashlib.sha256(raw).hexdigest(), raw
+
+
+def read_sponsor_input():
+    logo = None
+    if getattr(request, "mimetype", None) == "multipart/form-data":
+        try:
+            data = json.loads(request.form.get("payload", ""))
+        except (ValueError, TypeError):
+            raise ValueError("Ungültige Sponsordaten.")
+        file = request.files.get("logo")
+        if file is not None and file.filename:
+            logo = validate_logo(file)
+    else:
+        data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        raise ValueError("Ungültige Sponsordaten.")
+    if "address_addition" in data:
+        value = data["address_addition"]
+        if value is None:
+            value = ""
+        if not isinstance(value, str) or len(value.strip())>250 or "\n" in value or "\r" in value:
+            raise ValueError("Adresszusatz muss eine einzelne Zeile mit höchstens 250 Zeichen sein.")
+        data["address_addition"] = value.strip()
+    if "salutation_mode" in data and data["salutation_mode"] not in ("du","sie"):
+        raise ValueError("Bitte Du oder Sie auswählen.")
+    for key in ("logo_received", "remove_logo"):
+        if key in data and not isinstance(data[key], bool):
+            raise ValueError("Ungültiger Logo-Status.")
+    return data, logo
+
+
+def remove_unused_logos(conn):
+    conn.execute("DELETE FROM logo_assets WHERE NOT EXISTS (SELECT 1 FROM sponsor_logos WHERE sponsor_logos.digest=logo_assets.digest)")
+
+
+def update_sponsor_logo(conn, sponsor_id, data, logo):
+    if logo:
+        name, digest, raw = logo
+        conn.execute("INSERT OR IGNORE INTO logo_assets(digest,content,size) VALUES (?,?,?)", (digest, raw, len(raw)))
+        conn.execute("""INSERT INTO sponsor_logos(sponsor_id,digest,filename) VALUES (?,?,?)
+                        ON CONFLICT(sponsor_id) DO UPDATE SET digest=excluded.digest,filename=excluded.filename""",
+                     (sponsor_id, digest, name))
+    elif data.get("remove_logo"):
+        conn.execute("DELETE FROM sponsor_logos WHERE sponsor_id=?", (sponsor_id,))
+    attached = conn.execute("SELECT 1 FROM sponsor_logos WHERE sponsor_id=?", (sponsor_id,)).fetchone()
+    if attached:
+        conn.execute("UPDATE sponsors SET logo_received=1 WHERE id=?", (sponsor_id,))
+    elif "logo_received" in data or data.get("remove_logo"):
+        conn.execute("UPDATE sponsors SET logo_received=? WHERE id=?", (int(data.get("logo_received", False)), sponsor_id))
+    if logo or data.get("remove_logo"):
+        remove_unused_logos(conn)
+
+
+@app.get("/api/sponsors/<int:sponsor_id>/logo")
+@require_user
+def api_sponsor_logo(sponsor_id):
+    with db_connect() as conn:
+        row = conn.execute("""SELECT l.filename,a.content FROM sponsor_logos l
+                              JOIN logo_assets a ON a.digest=l.digest WHERE l.sponsor_id=?""", (sponsor_id,)).fetchone()
+    if not row:
+        return jsonify(error="Keine Logodatei vorhanden."), 404
+    # Always download as an attachment, including vector formats (no browser execution).
+    filename = row["filename"]
+    ext = Path(filename).suffix.lower()
+    return Response(row["content"], mimetype="application/octet-stream",
+                    headers={"Content-Disposition": "attachment; filename=\"logo"+ext+"\"; filename*=UTF-8''"+quote(filename, safe=""),
+                             "Cache-Control":"no-store", "X-Content-Type-Options":"nosniff"})
+
+
+@app.put("/api/sponsors/<int:sponsor_id>/benefit-completion")
+@require_user
+def api_benefit_completion(sponsor_id):
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict) or not isinstance(data.get("benefit"), str) or not isinstance(data.get("completed"), bool):
+        return jsonify(error="Ungültige Werbeleistung."), 400
+    try:
+        year = valid_year(data.get("year"))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    benefit = data["benefit"]
+    with db_connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM sponsors WHERE id=? AND year=?", (sponsor_id, year)).fetchone()
+        if not row:
+            return jsonify(error="Sponsor nicht gefunden."), 404
+        allowed = {line.strip() for line in row["benefits"].splitlines() if line.strip()}
+        if benefit not in allowed or row["status"] == "Abgesagt":
+            return jsonify(error="Diese Werbeleistung ist nicht (mehr) vereinbart."), 409
+        done = set(x for x in sponsor_dict(row)["completed_benefits"] if isinstance(x,str) and x in allowed)
+        if data["completed"]:
+            done.add(benefit)
+        else:
+            done.discard(benefit)
+        items = sorted(done)
+        conn.execute("""UPDATE sponsors SET completed_benefits=?,updated_at=CURRENT_TIMESTAMP,updated_by=?
+                        WHERE id=?""", (json.dumps(items,ensure_ascii=False), request.user["display_name"], sponsor_id))
+    return jsonify(ok=True,id=sponsor_id,year=year,completed_benefits=items)
 
 
 @app.get("/api/sponsors")
@@ -321,7 +681,7 @@ def api_sponsors():
     year = int(request.args.get("year", date.today().year))
     with db_connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM sponsors WHERE year=%s ORDER BY lower(company)", (year,))
+            cur.execute(SPONSOR_LIST_SQL, (year,))
             rows = cur.fetchall()
     return jsonify(sponsors=[sponsor_dict(r) for r in rows])
 
@@ -329,28 +689,51 @@ def api_sponsors():
 @app.post("/api/sponsors")
 @require_user
 def api_sponsor_create():
-    data = request.get_json(silent=True) or {}
+    try:
+        data, logo = read_sponsor_input()
+    except (ValueError, TypeError) as exc:
+        return jsonify(error=str(exc)), 400
     company = str(data.get("company", "")).strip()
     if not company:
         return jsonify(error="Firma ist erforderlich"), 400
     package = data.get("package", "Bronze")
     if package not in PACKAGES:
         return jsonify(error="Ungültiges Paket"), 400
-    benefits = str(data.get("benefits") or PACKAGE_BENEFITS[package])
+    try:
+        year = valid_year(data.get("year", date.today().year))
+        with db_connect() as conn:
+            config = fest_config(conn, year)
+        template = config["packages"][package]
+        benefits = str(data.get("benefits", "\n".join(template["benefits"])))
+        amount = money(data.get("amount", template["amount"]))
+        received = money(data.get("received_amount", amount if data.get("paid") else 0))
+        completed = benefit_checklist(data, benefits)
+        if data.get("status",STATUSES[0]) not in STATUSES:
+            raise ValueError("Ungültiges Jahr oder ungültiger Status.")
+        if "due_date" not in data:
+            data["due_date"] = config["payment_due"]
+        for k in ("payment_date","due_date"):
+            if data.get(k):
+                date.fromisoformat(data[k])
+    except (ValueError,TypeError) as exc:
+        return jsonify(error=str(exc)), 400
     with db_connect() as conn:
+        ensure_fest_year(conn, year)
         with conn.cursor() as cur:
             cur.execute(
-                """INSERT INTO sponsors(year,company,contact,phone,email,address,package,amount,status,paid,payment_date,due_date,benefits,notes,updated_by)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                """INSERT INTO sponsors(year,company,contact,phone,email,address,package,amount,status,paid,payment_date,due_date,benefits,notes,updated_by,received_amount,completed_benefits)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    int(data.get("year", date.today().year)), company, str(data.get("contact", "")),
+                    year, company, str(data.get("contact", "")),
                     str(data.get("phone", "")), str(data.get("email", "")), str(data.get("address", "")),
-                    package, float(data.get("amount", PACKAGES[package])), data.get("status", STATUSES[0]),
-                    bool(data.get("paid")), data.get("payment_date") or None, data.get("due_date") or None,
-                    benefits, str(data.get("notes", "")), request.user["display_name"],
+                    package, amount, data.get("status", STATUSES[0]),
+                    received >= amount and amount > 0, data.get("payment_date") or (date.today() if received else None), data.get("due_date") or None,
+                    benefits, str(data.get("notes", "")), request.user["display_name"], received, completed,
                 ),
             )
-            sid = cur.fetchone()["id"]
+            sid = cur.lastrowid
+            conn.execute("UPDATE sponsors SET invoice_salutation=?,address_addition=?,salutation_mode=? WHERE id=?", (str(data.get("invoice_salutation") or "").strip()[:250],data.get("address_addition",""),data.get("salutation_mode","sie"),sid))
+            update_sponsor_logo(conn, sid, data, logo)
         conn.commit()
     return jsonify(ok=True, id=sid)
 
@@ -358,24 +741,58 @@ def api_sponsor_create():
 @app.put("/api/sponsors/<int:sponsor_id>")
 @require_user
 def api_sponsor_update(sponsor_id):
-    data = request.get_json(silent=True) or {}
+    try:
+        data, logo = read_sponsor_input()
+    except (ValueError, TypeError) as exc:
+        return jsonify(error=str(exc)), 400
     company = str(data.get("company", "")).strip()
     if not company:
         return jsonify(error="Firma ist erforderlich"), 400
     package = data.get("package", "Bronze")
+    if package not in PACKAGES:
+        return jsonify(error="Ungültiges Paket"), 400
+    try:
+        year = valid_year(data.get("year", date.today().year))
+        with db_connect() as conn:
+            old = conn.execute("SELECT * FROM sponsors WHERE id=?", (sponsor_id,)).fetchone()
+            if not old:
+                return jsonify(error="Sponsor nicht gefunden"), 404
+            template = fest_config(conn, year)["packages"][package]
+        same_package = old["package"] == package and old["year"] == year
+        benefits = str(data.get("benefits", old["benefits"] if same_package else "\n".join(template["benefits"])))
+        amount = money(data.get("amount", old["amount"] if same_package else template["amount"]))
+        received = money(data.get("received_amount", amount if data.get("paid") else 0))
+        completed = benefit_checklist(data, benefits)
+        if data.get("status",STATUSES[0]) not in STATUSES:
+            raise ValueError("Ungültiges Jahr oder ungültiger Status.")
+        for k in ("payment_date","due_date"):
+            if data.get(k):
+                date.fromisoformat(data[k])
+    except (ValueError,TypeError) as exc:
+        return jsonify(error=str(exc)), 400
     with db_connect() as conn:
+        ensure_fest_year(conn, year)
         with conn.cursor() as cur:
             cur.execute(
-                """UPDATE sponsors SET year=%s,company=%s,contact=%s,phone=%s,email=%s,address=%s,package=%s,amount=%s,
-                   status=%s,paid=%s,payment_date=%s,due_date=%s,benefits=%s,notes=%s,updated_at=now(),updated_by=%s WHERE id=%s""",
+                """UPDATE sponsors SET year=?,company=?,contact=?,phone=?,email=?,address=?,package=?,amount=?,
+                   status=?,paid=?,payment_date=?,due_date=?,benefits=?,notes=?,updated_at=CURRENT_TIMESTAMP,updated_by=?,received_amount=?,completed_benefits=? WHERE id=?""",
                 (
-                    int(data.get("year", date.today().year)), company, str(data.get("contact", "")),
+                    year, company, str(data.get("contact", "")),
                     str(data.get("phone", "")), str(data.get("email", "")), str(data.get("address", "")),
-                    package, float(data.get("amount", PACKAGES.get(package, 0))), data.get("status", STATUSES[0]),
-                    bool(data.get("paid")), data.get("payment_date") or None, data.get("due_date") or None,
-                    str(data.get("benefits", "")), str(data.get("notes", "")), request.user["display_name"], sponsor_id,
+                    package, amount, data.get("status", STATUSES[0]),
+                    received >= amount and amount > 0, data.get("payment_date") or (date.today() if received else None), data.get("due_date") or None,
+                    benefits, str(data.get("notes", "")), request.user["display_name"], received, completed, sponsor_id,
                 ),
             )
+            if cur.rowcount != 1:
+                return jsonify(error="Sponsor nicht gefunden"), 404
+            if "invoice_salutation" in data:
+                conn.execute("UPDATE sponsors SET invoice_salutation=? WHERE id=?", (str(data.get("invoice_salutation") or "").strip()[:250],sponsor_id))
+            if "salutation_mode" in data:
+                conn.execute("UPDATE sponsors SET salutation_mode=? WHERE id=?", (data["salutation_mode"],sponsor_id))
+            if "address_addition" in data:
+                conn.execute("UPDATE sponsors SET address_addition=? WHERE id=?", (data["address_addition"],sponsor_id))
+            update_sponsor_logo(conn, sponsor_id, data, logo)
         conn.commit()
     return jsonify(ok=True)
 
@@ -385,7 +802,14 @@ def api_sponsor_update(sponsor_id):
 def api_sponsor_delete(sponsor_id):
     with db_connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM sponsors WHERE id=%s", (sponsor_id,))
+            cur.execute("SELECT invoice_number,received_amount,paid FROM sponsors WHERE id=?", (sponsor_id,))
+            record=cur.fetchone()
+            if not record:
+                return jsonify(error="Sponsor nicht gefunden"), 404
+            if record["invoice_number"] or record["paid"] or (record["received_amount"] or 0)>0:
+                return jsonify(error="Einträge mit Rechnungen oder Zahlungen können nicht gelöscht werden."), 409
+            cur.execute("DELETE FROM sponsors WHERE id=?", (sponsor_id,))
+            remove_unused_logos(conn)
         conn.commit()
     return jsonify(ok=True)
 
@@ -395,15 +819,17 @@ def api_sponsor_delete(sponsor_id):
 def api_invoice_number(sponsor_id):
     with db_connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM sponsors WHERE id=%s FOR UPDATE", (sponsor_id,))
+            cur.execute("BEGIN IMMEDIATE")
+            cur.execute("SELECT * FROM sponsors WHERE id=?", (sponsor_id,))
             sponsor = cur.fetchone()
             if not sponsor:
                 return jsonify(error="Sponsor nicht gefunden"), 404
             if sponsor["invoice_number"]:
-                return jsonify(invoice_number=sponsor["invoice_number"], invoice_date=sponsor["invoice_date"].isoformat() if sponsor["invoice_date"] else "")
-            cur.execute("SELECT invoice_prefix FROM app_settings WHERE id=1")
-            prefix = cur.fetchone()["invoice_prefix"] or str(sponsor["year"])
-            cur.execute("SELECT invoice_number FROM sponsors WHERE year=%s AND invoice_number<>''", (sponsor["year"],))
+                return jsonify(invoice_number=sponsor["invoice_number"], invoice_date=str(sponsor["invoice_date"]) if sponsor["invoice_date"] else "")
+            cur.execute("SELECT invoice_prefix,default_due_days FROM app_settings WHERE id=1")
+            settings=cur.fetchone()
+            prefix = settings["invoice_prefix"] or str(sponsor["year"])
+            cur.execute("SELECT invoice_number FROM sponsors WHERE invoice_number LIKE ?", (prefix + "-%",))
             max_no = 0
             for row in cur.fetchall():
                 try:
@@ -413,8 +839,8 @@ def api_invoice_number(sponsor_id):
             number = f"{prefix}-{max_no+1:03d}"
             invoice_date = date.today()
             cur.execute(
-                "UPDATE sponsors SET invoice_number=%s,invoice_date=%s,updated_at=now(),updated_by=%s WHERE id=%s",
-                (number, invoice_date, request.user["display_name"], sponsor_id),
+                "UPDATE sponsors SET invoice_number=?,invoice_date=?,due_date=COALESCE(due_date,?),updated_at=CURRENT_TIMESTAMP,updated_by=? WHERE id=?",
+                (number, invoice_date, invoice_date+timedelta(days=settings["default_due_days"]), request.user["display_name"], sponsor_id),
             )
         conn.commit()
     return jsonify(invoice_number=number, invoice_date=invoice_date.isoformat())
@@ -429,15 +855,962 @@ def api_dashboard():
             cur.execute(
                 """SELECT COUNT(*) AS sponsors,
                    COALESCE(SUM(CASE WHEN status='Zugesagt' THEN amount ELSE 0 END),0) AS pledged,
-                   COALESCE(SUM(CASE WHEN status='Zugesagt' AND paid THEN amount ELSE 0 END),0) AS paid,
-                   COALESCE(SUM(CASE WHEN status='Zugesagt' AND NOT paid THEN amount ELSE 0 END),0) AS open
-                   FROM sponsors WHERE year=%s""",
+                   COALESCE(SUM(COALESCE(received_amount, CASE WHEN paid THEN amount ELSE 0 END)),0) AS paid,
+                   COALESCE(SUM(CASE WHEN status='Zugesagt' THEN MAX(0,amount-COALESCE(received_amount, CASE WHEN paid THEN amount ELSE 0 END)) ELSE 0 END),0) AS open
+                   FROM sponsors WHERE year=?""",
                 (year,),
             )
             d = cur.fetchone()
-            cur.execute("SELECT status,COUNT(*) AS c FROM sponsors WHERE year=%s GROUP BY status", (year,))
+            cur.execute("SELECT status,COUNT(*) AS c FROM sponsors WHERE year=? GROUP BY status", (year,))
             by_status = {r["status"]: r["c"] for r in cur.fetchall()}
-    return jsonify(sponsors=d["sponsors"], pledged=float(d["pledged"]), paid=float(d["paid"]), open=float(d["open"]), by_status=by_status)
+    return jsonify(sponsors=d["sponsors"], pledged=round(float(d["pledged"]),2), paid=round(float(d["paid"]),2), open=round(float(d["open"]),2), by_status=by_status)
+
+
+def release_version(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", value):
+        raise ValueError("Ungültige Versionsnummer")
+    return tuple(int(part) for part in value.split("."))
+
+
+def clean_manifest(raw):
+    if not isinstance(raw,dict):
+        raise ValueError("Ungültige Versionsdaten")
+    version=raw.get("version")
+    release_version(version)
+    history=[]
+    entries=raw.get("history",[])
+    if not isinstance(entries,list):
+        raise ValueError("Ungültige Versionshistorie")
+    for item in entries[:50]:
+        if not isinstance(item,dict):
+            continue
+        release_version(item.get("version"))
+        changes=item.get("changes",[])
+        if not isinstance(changes,list):
+            continue
+        history.append({"version":item["version"],"date":str(item.get("date",""))[:20],"changes":[str(c)[:300] for c in changes[:20]]})
+    return {"version":version,"released_at":str(raw.get("released_at",""))[:20],"history":history}
+
+
+UPDATE_BUSY_PHASES={"queued","preparing","applying","restarting"}
+UPDATE_DATA=Path(__file__).resolve().parent/"data"
+
+
+def update_status():
+    try:
+        data=json.loads((UPDATE_DATA/"update-status.json").read_text())
+        if isinstance(data,dict):
+            return {k:data.get(k) for k in ("phase","message","version")}
+    except (OSError,ValueError):
+        pass
+    return {}
+
+
+def update_install_enabled():
+    return (DB_PATH==UPDATE_DATA/"ffndf.sqlite3" and Path("/usr/local/lib/ffndf/update_worker.py").is_file()
+            and Path("/etc/systemd/system/ffndf-update.path").is_file())
+
+
+def update_write_json(path,value):
+    temp=path.with_name(path.name+"."+secrets.token_hex(8))
+    try:
+        with open(temp,"x",encoding="utf-8") as file:
+            os.chmod(temp,0o600)
+            json.dump(value,file,ensure_ascii=False)
+            file.flush();os.fsync(file.fileno())
+        os.replace(temp,path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+@app.post("/api/system/install")
+@require_user
+def api_system_install():
+    if request.user["role"]!="admin":
+        return jsonify(error="Nur Administratoren können Updates installieren."),403
+    if not update_install_enabled():
+        return jsonify(error="Einmalige Einrichtung über Termius erforderlich."),409
+    try:
+        version=(request.get_json(silent=True) or {}).get("version")
+        if release_version(version)<=release_version(APP_VERSION):raise ValueError()
+    except (ValueError,TypeError,AttributeError):
+        return jsonify(error="Bitte zuerst eine neuere Version suchen."),400
+    with open(UPDATE_DATA/"update-lock","a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        marker=UPDATE_DATA/"update-request.json"
+        if marker.exists() or update_status().get("phase") in UPDATE_BUSY_PHASES:
+            return jsonify(error="Ein Update läuft bereits."),409
+        update_write_json(UPDATE_DATA/"update-status.json",{"phase":"queued","message":"Update angefordert. Bitte warten …","version":version})
+        try:
+            update_write_json(marker,{"version":version})
+        except OSError:
+            update_write_json(UPDATE_DATA/"update-status.json",{"phase":"error","message":"Update konnte nicht angefordert werden.","version":version})
+            return jsonify(error="Update konnte nicht angefordert werden."),500
+    return jsonify(ok=True),202
+
+
+@app.get("/api/system")
+@require_user
+def api_system():
+    try:
+        local=clean_manifest(json.loads((Path(__file__).parent/"RELEASE.json").read_text()))
+    except (OSError,ValueError,TypeError):
+        local={"version":APP_VERSION,"history":[],"released_at":""}
+    result={"update_install_enabled":update_install_enabled(),"update_job":update_status(),"installed":APP_VERSION,"history":local["history"],"latest":None,"update_available":None,"check_error":None}
+    if request.args.get("check")=="1":
+        try:
+            req=urllib.request.Request(RELEASE_URL, headers={"User-Agent":"FFNDf-Updatepruefung/2.0"})
+            with urllib.request.urlopen(req,timeout=5) as response:
+                raw=response.read(65537)
+            if len(raw)>65536:
+                raise ValueError("Versionsdatei zu groß")
+            remote=clean_manifest(json.loads(raw))
+            result.update(latest=remote["version"],update_available=release_version(remote["version"])>release_version(APP_VERSION),history=remote["history"])
+        except (OSError,ValueError,TypeError):
+            result["check_error"]="GitHub derzeit nicht erreichbar oder Versionsdatei fehlt."
+    return jsonify(**result)
+
+
+# Invoice layout and artwork stay in the local database, never in the code repository.
+INVOICE_LAYOUT_DEFAULTS = {
+    "commander_title": "KOMMANDANT", "commander_name": "", "commander_phone": "",
+    "commander_email": "", "editor_name": "", "place": "Niederndorf", "website": "",
+    "account_holder": "", "payment_reference": "Unterstützung {year}",
+    "use_signature": False, "logo": "", "signature": "", "background_pdf": "",
+}
+INVOICE_ORG_FIELDS = ("organization","address","email","phone","iban","bic")
+INVOICE_IMAGE_LIMIT = 300 * 1024
+
+
+def get_invoice_layout(conn):
+    row = conn.execute("SELECT config FROM invoice_layout WHERE id=1").fetchone()
+    return {**INVOICE_LAYOUT_DEFAULTS, **(json.loads(row["config"]) if row else {})}
+
+
+def invoice_asset(value):
+    if not isinstance(value, str):
+        raise ValueError("Ungültige Bilddatei.")
+    if not value:
+        return ""
+    match = re.fullmatch(r"data:image/(jpeg|png);base64,([A-Za-z0-9+/=]+)", value)
+    if not match or len(match[2]) > (INVOICE_IMAGE_LIMIT+2)//3*4:
+        raise ValueError("Bitte JPG oder PNG mit höchstens 300 KB auswählen.")
+    try:
+        raw = base64.b64decode(match[2], validate=True)
+    except (ValueError,binascii.Error):
+        raise ValueError("Ungültige Bilddatei.")
+    if len(raw)>INVOICE_IMAGE_LIMIT or not (raw.startswith(b"\xff\xd8\xff") if match[1]=="jpeg" else raw.startswith(b"\x89PNG\r\n\x1a\n")):
+        raise ValueError("Ungültige Bilddatei (JPG/PNG, maximal 300 KB).")
+    return "data:image/"+match[1]+";base64,"+base64.b64encode(raw).decode("ascii")
+
+
+# Prepared A4 letterheads contain only static artwork and private template settings.
+# The resulting invoice is merged onto a new document; no PDF metadata/actions
+# from the template are carried into an invoice.
+INVOICE_PDF_LIMIT = 1024 * 1024
+
+def invoice_background_available():
+    try:
+        from pypdf import PdfReader, PdfWriter
+        return invoice_pdf_available()
+    except ImportError:
+        return False
+
+def invoice_background(value):
+    if not isinstance(value,str):
+        raise ValueError("Ungültige PDF-Vorlage.")
+    if not value:
+        return "",None
+    if not invoice_background_available():
+        raise ValueError("Für PDF-Vorlagen bitte python3-pypdf und python3-reportlab installieren.")
+    match=re.fullmatch(r"data:application/pdf;base64,([A-Za-z0-9+/=]+)",value)
+    if not match or len(match[1])>(INVOICE_PDF_LIMIT+2)//3*4:
+        raise ValueError("Bitte die vorbereitete A4-PDF-Vorlage (maximal 1 MB) auswählen.")
+    try:
+        from pypdf import PdfReader
+        raw=base64.b64decode(match[1],validate=True)
+        if len(raw)>INVOICE_PDF_LIMIT or not raw.startswith(b"%PDF-"):
+            raise ValueError()
+        reader=PdfReader(io.BytesIO(raw))
+        if reader.is_encrypted or len(reader.pages)!=1:
+            raise ValueError()
+        page=reader.pages[0]
+        if abs(float(page.mediabox.width)-595.28)>2 or abs(float(page.mediabox.height)-841.89)>2 or page.rotation!=0 or page.get("/Annots"):
+            raise ValueError()
+        if abs(float(page.mediabox.left))>.1 or abs(float(page.mediabox.bottom))>.1:
+            raise ValueError()
+        data=json.loads(str((reader.metadata or {}).get("/FFNDfTemplate","")))
+        if data.get("format")!="FFNDF_INVOICE_LAYOUT_V1" or not isinstance(data.get("layout"),dict) or not isinstance(data.get("organization"),dict):
+            raise ValueError()
+        if data["layout"].get("background_pdf"):
+            raise ValueError()
+    except Exception:
+        raise ValueError("Keine gültige vorbereitete FFNDf-A4-PDF-Vorlage. Bitte die leere Vorlagendatei verwenden.")
+    return "data:application/pdf;base64,"+base64.b64encode(raw).decode("ascii"),data
+
+def merge_invoice_background(overlay,background,subject,author):
+    from pypdf import PdfReader,PdfWriter
+    source=PdfReader(io.BytesIO(base64.b64decode(background.split(",",1)[1])))
+    ink=PdfReader(io.BytesIO(overlay))
+    writer=PdfWriter()
+    page=writer.add_page(source.pages[0])
+    page.merge_page(ink.pages[0],over=True)
+    writer.add_metadata({"/Title":subject,"/Author":author})
+    out=io.BytesIO();writer.write(out)
+    return out.getvalue()
+
+
+@app.post("/api/invoice-layout/preview-pdf")
+@require_user
+def api_invoice_layout_preview_pdf():
+    if request.user["role"]!="admin":
+        return jsonify(error="Nur Administratoren können die Rechnungsvorlage bearbeiten."),403
+    payload=request.get_json(silent=True) or {}
+    try:
+        value,data=invoice_background(payload.get("background_pdf"))
+        if not data:
+            raise ValueError("Bitte eine PDF auswählen.")
+        layout=clean_invoice_layout(data["layout"],INVOICE_LAYOUT_DEFAULTS)
+        layout["background_pdf"]=value
+        if not layout["signature"] or not layout["use_signature"]:
+            raise ValueError("Die vorbereitete PDF benötigt die freigegebene Unterschriftsgrafik für längere Rechnungen.")
+        org={}
+        for key in INVOICE_ORG_FIELDS:
+            v=data["organization"].get(key,"")
+            if not isinstance(v,str) or len(v)>1000:
+                raise ValueError("Ungültige Absenderangaben.")
+            org[key]=v.strip()
+        if not org["organization"]:
+            raise ValueError("Bitte den Namen der Feuerwehr eingeben.")
+    except (ValueError,TypeError,AttributeError) as exc:
+        return jsonify(error=str(exc)),400
+    return invoice_layout_response(layout,org)
+
+
+def clean_invoice_layout(raw, old):
+    if not isinstance(raw,dict):
+        raise ValueError("Ungültige Rechnungsvorlage.")
+    result = {}
+    for key, default in INVOICE_LAYOUT_DEFAULTS.items():
+        value = raw.get(key,old.get(key,default))
+        if key == "background_pdf":
+            result[key],background_data=invoice_background(value)
+        elif key in ("logo","signature"):
+            result[key] = invoice_asset(value)
+        elif key == "use_signature":
+            if not isinstance(value,bool):
+                raise ValueError("Ungültige Unterschrift-Einstellung.")
+            result[key] = value
+        else:
+            if not isinstance(value,str) or len(value)>500:
+                raise ValueError("Rechnungsangaben sind zu lang oder ungültig.")
+            result[key] = value.strip()
+    if not result["signature"]:
+        result["use_signature"] = False
+    if result["background_pdf"]:
+        # Static parts are embedded in the PDF. Retain the matching artwork and
+        # contact details for the overflow layout and prevent inconsistent edits.
+        fixed=clean_invoice_layout(background_data["layout"],INVOICE_LAYOUT_DEFAULTS)
+        for key in ("commander_title","commander_name","commander_phone","commander_email","editor_name","website","logo","signature","use_signature"):
+            if result[key]!=fixed[key]:
+                raise ValueError("Feste Bestandteile der PDF können nicht geändert werden. Bitte zuerst die PDF-Vorlage entfernen.")
+        if not result["use_signature"]:
+            raise ValueError("Die PDF-Vorlage enthält eine feste Unterschrift. Bitte zuerst die PDF-Vorlage entfernen.")
+    return result
+
+
+def invoice_layout_response(layout, org):
+    # For previews, only authenticated users see the saved artwork; sent with no-store.
+    return jsonify(layout=layout,organization={key:org.get(key,"") for key in INVOICE_ORG_FIELDS})
+
+
+@app.get("/api/invoice-layout")
+@require_user
+def api_invoice_layout_get():
+    if request.user["role"]!="admin":
+        return jsonify(error="Nur Administratoren können die Rechnungsvorlage bearbeiten."),403
+    with db_connect() as conn:
+        return invoice_layout_response(get_invoice_layout(conn),conn.execute("SELECT * FROM app_settings WHERE id=1").fetchone())
+
+
+@app.put("/api/invoice-layout")
+@require_user
+def api_invoice_layout_put():
+    if request.user["role"]!="admin":
+        return jsonify(error="Nur Administratoren können die Rechnungsvorlage bearbeiten."),403
+    payload=request.get_json(silent=True) or {}
+    if not isinstance(payload,dict):
+        return jsonify(error="Ungültige Rechnungsvorlage."),400
+    with db_connect() as conn:
+        try:
+            layout=clean_invoice_layout(payload.get("layout"),get_invoice_layout(conn))
+            org=conn.execute("SELECT * FROM app_settings WHERE id=1").fetchone()
+            organization=payload.get("organization",{})
+            if not isinstance(organization,dict):
+                raise ValueError("Ungültige Absenderangaben.")
+            for key in INVOICE_ORG_FIELDS:
+                if key in organization:
+                    value=organization[key]
+                    if not isinstance(value,str) or len(value)>1000:
+                        raise ValueError("Ungültige Absenderangaben.")
+                    org[key]=value.strip()
+            if not org["organization"]:
+                raise ValueError("Bitte den Namen der Feuerwehr eingeben.")
+        except (ValueError,TypeError) as exc:
+            return jsonify(error=str(exc)),400
+        conn.execute("""INSERT INTO invoice_layout(id,config) VALUES(1,?)
+                        ON CONFLICT(id) DO UPDATE SET config=excluded.config""",(json.dumps(layout,ensure_ascii=False),))
+        conn.execute("""UPDATE app_settings SET organization=?,address=?,email=?,phone=?,iban=?,bic=? WHERE id=1""",
+                     tuple(org[key] for key in INVOICE_ORG_FIELDS))
+        return invoice_layout_response(layout,org)
+
+
+GERMAN_MONTHS=("Januar","Februar","März","April","Mai","Juni","Juli","August","September","Oktober","November","Dezember")
+
+def invoice_date_de(value):
+    try:
+        d=date.fromisoformat(str(value)[:10])
+        return f"{d.day}. {GERMAN_MONTHS[d.month-1]} {d.year}"
+    except (TypeError,ValueError):
+        return ""
+
+
+def invoice_euro(value):
+    return f"{float(value or 0):,.2f}".replace(",","|").replace(".",",").replace("|",".")+" €"
+
+
+def invoice_event_name(event,year):
+    name=str(event or "Feuerwehrfest").strip()
+    if name=="Jährliches Feuerwehrfest":
+        name="Feuerwehrfest"
+    return name if str(year) in name else f"{name} {year}"
+
+
+def invoice_organization_genitive(name):
+    name=str(name or "")
+    return re.sub(r"^Freiwillige(?= Feuerwehr)","Freiwilligen",name,flags=re.IGNORECASE)
+
+
+def invoice_footer_address(value):
+    parts=[x.strip() for x in str(value or "").splitlines() if x.strip()]
+    if len(parts)==2 and re.match(r"^(?:A[- ]*)?\d{4,5}\s",parts[-1]):
+        parts.reverse()
+    return " – ".join(parts)
+
+
+def invoice_tax_note(org):
+    return str(org.get("tax_note") or "").strip() or DEFAULT_TAX_NOTE
+
+
+def visible_invoice_number(s,org):
+    return str(s.get("invoice_number") or "") if org.get("show_invoice_number") else ""
+
+
+def invoice_subject(s,org,event):
+    return " ".join(x for x in ("Rechnung",visible_invoice_number(s,org),"Sponsoring",event) if x)
+
+
+def invoice_payment_reference(s,org,layout):
+    value=(layout.get("payment_reference") or "Unterstützung {year}").replace("{year}",str(s["year"])).replace("{invoice}",visible_invoice_number(s,org))
+    return value.strip(" ,-–/") or ("Unterstützung "+str(s["year"]))
+
+
+def invoice_filename(s,org):
+    try:
+        day=date.fromisoformat(s.get("invoice_date") or "").isoformat()
+    except (ValueError,TypeError):
+        day=date.today().isoformat()
+    company=re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", str(s.get("company") or "Sponsor")).strip(" .")[:140].rstrip(" .")
+    return f"{day} Rechnung Sponsoring FFNDF {s['year']} - {company or 'Sponsor'}.pdf"
+
+
+def invoice_greeting(s):
+    custom=(s.get("invoice_salutation") or "").strip()
+    contact=(s.get("contact") or "").strip()
+    contact=re.sub(r"^(?:z\.\s*h\.\s*|zu Händen\s+)", "", contact, flags=re.I)
+    if custom:
+        return custom if custom[-1] in ",.!?" else custom+","
+    if not contact:
+        return "Sehr geehrte Damen und Herren,"
+    if s.get("salutation_mode")=="du":
+        name=re.sub(r"^(?:Herrn?|Frau)\s+", "", contact, flags=re.I)
+        return "Hallo "+(name.split()[0] if name.split() else contact)+","
+    if re.match(r"^Herrn?\s+",contact,re.I):
+        return "Sehr geehrter Herr "+re.sub(r"^Herrn?\s+","",contact,flags=re.I)+","
+    if re.match(r"^Frau\s+",contact,re.I):
+        return "Sehr geehrte Frau "+contact.split(" ",1)[1]+","
+    return "Guten Tag "+contact+","
+
+
+def invoice_benefit_lines(s):
+    """Keep the original agreed service names and their order; never add a service."""
+    return list(dict.fromkeys(x.strip() for x in (s.get("benefits") or "").splitlines() if x.strip())) or ["Sponsoring des Feuerwehrfestes"]
+
+
+def invoice_html(s,org,layout,fest,embedded=False):
+    def esc(value):
+        return html.escape(str(value if value is not None else ""),quote=True)
+    def lines(value):
+        return esc(value).replace("\n","<br>")
+    def contact(label,value):
+        return f'<dt>{esc(label)}</dt><dd>{lines(value)}</dd>' if value else ""
+    def img(value,css,alt):
+        return f'<img class="{css}" src="{esc(value)}" alt="{alt}">' if value else ""
+    year=s["year"]
+    event=invoice_event_name(fest.get("event_name") or org.get("event_name"),year)
+    date_text=invoice_date_de(s.get("invoice_date"))
+    subject=invoice_subject(s,org,event)
+    greeting=invoice_greeting(s)
+    company=esc(s.get("company"))
+    c=(s.get("contact") or "").strip()
+    recipient=company+(f"<br>{esc(c if c.lower().startswith(('z.h.','z. h.','zu händen')) else 'z. H. '+c)}" if c else "")
+    if s.get("address_addition"):
+        recipient+="<br>"+lines(s["address_addition"])
+    if s.get("address"):
+        address=str(s["address"]).replace("\r\n","\n").replace("\r","\n")
+        if "\n" not in address and ", " in address:
+            address=address.replace(", ","\n")
+        recipient+="<br>"+lines(address)
+    logo=img(layout.get("logo"),"letter-logo","Feuerwehr-Logo") or f'<div class="fallback-logo">{esc(org["organization"])}</div>'
+    signature=img(layout.get("signature"),"signature-image","Unterschrift des Kommandanten") if layout.get("use_signature") else ""
+    commander=layout.get("commander_name","")
+    commander_block=(f'<b>{esc(layout.get("commander_title"))}</b><br><b>{esc(commander)}</b>' if commander else "")
+    details=contact("Tel:",layout.get("commander_phone"))+contact("Email:",layout.get("commander_email"))
+    if layout.get("editor_name"):
+        details+='<dt class="editor">Bearbeiter:</dt><dd class="editor">'+esc(layout["editor_name"])+'</dd>'
+    benefits=invoice_benefit_lines(s)
+    benefit_list='<ul class="invoice-benefits">'+''.join(f'<li>{esc(x)}</li>' for x in benefits)+'</ul>' 
+    amount=esc(invoice_euro(s["amount"]))
+    account_holder=layout.get("account_holder") or org.get("organization")
+    ref=invoice_payment_reference(s,org,layout)
+    # The editable organization setting controls the wording on the document.
+    due_html=f'<p><b>Fällig am:</b> {esc(invoice_date_de(s["due_date"]))}</p>' if s.get("due_date") else ""
+    tax_html=f'<p class="bank-tax">{lines(invoice_tax_note(org))}</p>'
+    address_footer=invoice_footer_address(org.get("address"))
+    footer1=" – ".join(x for x in (address_footer,("Tel "+org["phone"]) if org.get("phone") else "") if x)
+    footer2=" · ".join(x for x in (("e-mail: "+org["email"]) if org.get("email") else "",("web: "+layout["website"]) if layout.get("website") else "") if x)
+    pdf_link=f'<a href="/api/sponsors/{int(s["id"])}/invoice.pdf" download>PDF herunterladen</a>' if invoice_pdf_available() and s.get("id") else ""
+    actions="" if embedded else f'<div class="actions"><a href="/">Zur App</a>{pdf_link}<button type="button" onclick="window.print()">Drucken / PDF sichern</button></div>'
+    return f'''<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(subject)}</title><style>
+@page{{size:A4;margin:0}}
+*{{box-sizing:border-box}}
+body{{margin:0;color:#111;background:#edf0f3;font-family:Calibri,Carlito,"Arial",sans-serif;font-size:10.5pt;line-height:1.45}}
+.actions{{max-width:210mm;margin:0 auto;padding:10px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}}
+.actions button,.actions a{{font:inherit;text-decoration:none;padding:10px 16px;border:1px solid #a71d2a;border-radius:8px;color:#a71d2a;background:#fff;cursor:pointer}}
+.actions button{{background:#a71d2a;color:#fff;font-weight:bold}}
+.sheet{{width:210mm;min-height:297mm;margin:0 auto 15px;background:#fff;padding:20mm 20mm 8mm;display:flex;flex-direction:column;box-shadow:0 4px 20px #0001;overflow-wrap:anywhere}}
+.letterhead{{min-height:35mm;display:flex;align-items:flex-start}}
+.letter-logo{{width:73mm;height:34mm;object-fit:contain;object-position:left top;display:block}}
+.fallback-logo{{font-size:20pt;font-weight:bold;color:#a71d2a;max-width:105mm;padding:4mm 0}}
+.address-row{{display:grid;grid-template-columns:55% minmax(0,1fr);gap:3mm;min-height:42mm;margin-top:1mm}}
+.recipient{{padding-top:5mm;font-weight:700;line-height:1.48}}
+.commander{{font-size:8.5pt;line-height:1.55}}
+.commander dl{{display:grid;grid-template-columns:23mm minmax(0,1fr);gap:1mm 1mm;margin:5mm 0 0}}
+.commander dt{{font-weight:bold}}.commander dd{{margin:0}}.commander .editor{{margin-top:5mm}}
+.date{{text-align:right;margin:4mm 0 0;padding-right:0}}
+.subject{{margin:0 0 5mm}}.subject b{{margin-right:2mm}}
+.greeting{{margin:0 0 4mm}}
+.intro{{margin:0 0 9mm}}
+.position-table{{width:100%;border-collapse:collapse;table-layout:fixed;text-align:center;break-inside:avoid}}
+.position-table th{{font-weight:bold;font-size:11pt;border-bottom:1px solid #111;padding:0 1mm 0.5mm}}
+.position-table th:first-child{{width:29%}}.position-table th:nth-child(2){{width:43%}}.position-table th:last-child{{width:28%}}
+.position-table td{{padding:4mm 2mm;vertical-align:top}}
+.position-table td:first-child{{font-weight:bold}}
+.position-table td:nth-child(2){{font-size:10pt;text-align:left}}
+.invoice-benefits{{list-style:disc;margin:0 0 0 16mm;padding:0 0 0 4mm;line-height:1.35}}
+.invoice-benefits li{{margin:0;padding:0;break-inside:avoid}}
+.position-table tbody tr{{height:35mm}}
+.total-row{{display:grid;grid-template-columns:43% 29% 28%;margin-top:10mm;align-items:end;break-inside:avoid}}
+.total-row strong{{text-align:center;border-bottom:3px double #111;padding:0 0 1mm;font-size:10.5pt}}
+.total-row strong:first-of-type{{grid-column:2}}
+.signoff{{margin-top:1mm;break-inside:avoid}}
+.signature-space{{height:20mm;display:flex;align-items:center}}
+.signature-image{{width:49mm;height:18mm;object-fit:contain;object-position:left center;display:block}}
+.signer{{font-weight:bold;margin:0}}
+.bank{{margin-top:6mm;break-inside:avoid;line-height:1.25}}
+.bank p{{margin:0}}
+.bank-details{{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:0 4mm;align-items:start}}
+.bank .bank-tax{{font-size:9pt;line-height:1.25;margin:1.8mm 0 0}}
+
+.footer{{margin-top:auto;text-align:center;font-size:10pt;padding-top:8mm;line-height:1.4}}
+.footer p{{margin:0}}
+@media screen and (max-width:800px){{
+ body{{font-size:14px}}.sheet{{width:100%;min-height:0;padding:16px;margin:0;box-shadow:none}}.actions{{position:sticky;top:0;background:#edf0f3;z-index:2}}
+ .letterhead{{min-height:0;margin-bottom:12px}}.letter-logo{{width:65mm;max-width:80%;height:auto}}
+ .address-row{{grid-template-columns:1fr;min-height:0;gap:12px}}.recipient{{padding-top:0}}.commander{{font-size:12px}}.commander dl{{margin:6px 0 0;grid-template-columns:85px minmax(0,1fr)}}.commander .editor{{margin-top:3px}}
+ .date{{padding-right:0;margin-top:16px}}.subject{{margin-bottom:14px}}.intro{{margin-bottom:16px}}
+ .position-table th{{font-size:12px}}.position-table td{{padding:10px 4px;font-size:12px}}.position-table td:nth-child(2){{font-size:12px}}.invoice-benefits{{margin-left:3px}}
+ .position-table tbody tr{{height:auto}}.total-row{{margin-top:12px;grid-template-columns:20% 45% 35%}}.total-row strong{{font-size:13px}}.bank{{margin-top:16px}}.bank-details{{grid-template-columns:1fr;gap:2px}}.bank .bank-tax{{font-size:12px;line-height:1.3}}.footer{{font-size:12px}}
+}}
+@media print{{
+ body{{background:#fff}}.actions{{display:none!important}}.sheet{{width:210mm;min-height:296.5mm;margin:0;padding:20mm 20mm 8mm;box-shadow:none}}
+ .position-table,.total-row,.signoff,.bank,.footer{{break-inside:avoid}}
+}}
+</style></head><body>
+{actions}
+<main class="sheet">
+<header class="letterhead">{logo}</header>
+<section class="address-row"><div class="recipient">{recipient}</div><div class="commander">{commander_block}<dl>{details}</dl></div></section>
+<p class="date">{esc(layout.get("place") or "Niederndorf")} am, {esc(date_text)}</p>
+<p class="subject"><b>Betreff:</b> {esc(subject)}</p>
+<p class="greeting">{esc(greeting)}</p>
+<p class="intro">im Namen der {esc(invoice_organization_genitive(org["organization"]))} bedanke ich mich sehr herzlich für die Unterstützung im Zuge unseres Feuerwehrfestes und bitte um Überweisung folgender Positionen:</p>
+<table class="position-table"><thead><tr><th>Schaltung</th><th>Leistungen</th><th>Zwischensumme</th></tr></thead>
+<tbody><tr><td>Werbepaket {esc(str(s.get("package") or "").upper())}</td><td>{benefit_list}</td><td>{amount}</td></tr></tbody></table>
+<div class="total-row"><strong>Gesamtsumme:</strong><strong>{amount}</strong></div>
+<section class="signoff"><div class="signature-space">{signature}</div>{f'<p class="signer">{esc(commander)}</p>' if commander else '<p class="signer">Kommandant</p>'}</section>
+<section class="bank"><p><b>Bankdaten:</b></p><p>{esc(account_holder)}</p><div class="bank-details"><p><b>IBAN:</b> {esc(org.get("iban"))}</p><p><b>BIC:</b> {esc(org.get("bic"))}</p><p><b>Verwendungszweck:</b> {esc(ref)}</p>{due_html}</div>{tax_html}</section>
+<footer class="footer"><p>{esc(footer1)}</p><p>{esc(footer2)}</p></footer>
+</main></body></html>'''
+
+
+@app.get("/api/sponsors/<int:sponsor_id>/invoice")
+@require_user
+def api_sponsor_invoice(sponsor_id):
+    with db_connect() as conn:
+        s=conn.execute("SELECT * FROM sponsors WHERE id=?",(sponsor_id,)).fetchone()
+        if not s:
+            return jsonify(error="Sponsor nicht gefunden."),404
+        if not s.get("invoice_number"):
+            return jsonify(error="Bitte zuerst eine Rechnungsnummer in der App erstellen."),409
+        org=conn.execute("SELECT * FROM app_settings WHERE id=1").fetchone()
+        if not org.get("address") or not org.get("iban"):
+            return jsonify(error="Bitte zuerst Adresse und IBAN in den Einstellungen ergänzen."),400
+        layout=get_invoice_layout(conn)
+        fest=fest_config(conn,s["year"])
+    if request.args.get("html")!="1" and layout.get("background_pdf") and invoice_background_available():
+        try:
+            content=invoice_pdf(s,org,layout,fest)
+            return Response(content,mimetype="application/pdf",headers={"Content-Disposition":"inline; filename=\"Rechnung.pdf\""})
+        except Exception:
+            pass
+    return Response(invoice_html(s,org,layout,fest,embedded=request.args.get("embedded")=="1"),mimetype="text/html")
+
+
+# Optional print-engine dependency. HTML A4 printing remains available without it.
+def invoice_pdf_available():
+    try:
+        from reportlab.pdfgen import canvas
+        return True
+    except ImportError:
+        return False
+
+
+def invoice_preview_available():
+    if not shutil.which("pdftoppm") or not invoice_pdf_available():
+        return False
+    try:
+        from pypdf import PdfReader
+        return True
+    except ImportError:
+        return False
+
+
+def invoice_page_image(content,page_number):
+    """Render a complete A4 PDF page locally. No private files written or uploaded."""
+    from pypdf import PdfReader
+    count=len(PdfReader(io.BytesIO(content)).pages)
+    if not 1<=page_number<=count:
+        raise IndexError("Seite nicht vorhanden.")
+    renderer=shutil.which("pdftoppm")
+    if not renderer:
+        raise RuntimeError("PDF-Vorschau nicht verfügbar.")
+    out=subprocess.run([renderer,"-f",str(page_number),"-l",str(page_number),
+                        "-singlefile","-scale-to","1800","-jpeg","-jpegopt","quality=94","-"],
+                       input=content,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30,check=True)
+    if not out.stdout.startswith(b"\xff\xd8") or len(out.stdout)>12*1024*1024:
+        raise RuntimeError("PDF-Vorschau konnte nicht erzeugt werden.")
+    return out.stdout,count
+
+
+def invoice_pdf(s,org,layout,fest):
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_LEFT,TA_CENTER,TA_RIGHT
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+    from reportlab.platypus import Paragraph, Table, TableStyle, SimpleDocTemplate, Spacer, KeepTogether, Image
+    # Carlito is metrically compatible with the supplied Calibri letterhead.
+    normal,bold="Helvetica","Helvetica-Bold"
+    for folder in (Path("/usr/share/fonts/truetype/crosextra"),Path("/usr/share/fonts/truetype/carlito"),Path("/usr/share/fonts/truetype/artifacts/carlito")):
+        try:
+            regular=next((x for x in folder.glob("*.ttf") if "regular" in x.name.lower()),None)
+            heavy=next((x for x in folder.glob("*.ttf") if "bold" in x.name.lower() and "italic" not in x.name.lower()),None)
+            if regular and heavy:
+                pdfmetrics.registerFont(TTFont("FFNDfCarlito",str(regular)))
+                pdfmetrics.registerFont(TTFont("FFNDfCarlito-Bold",str(heavy)))
+                pdfmetrics.registerFontFamily("FFNDfCarlito",normal="FFNDfCarlito",bold="FFNDfCarlito-Bold")
+                normal,bold="FFNDfCarlito","FFNDfCarlito-Bold"
+                break
+        except (OSError,ValueError):
+            pass
+    def esc(value):
+        return html.escape(str(value if value is not None else ""),quote=False).replace("\n","<br/>")
+    def para(markup,size=11,weight=False,align=TA_LEFT,leading=None):
+        return Paragraph(markup,ParagraphStyle("invoice",fontName=bold if weight else normal,fontSize=size,
+                         leading=leading or size*1.32,alignment=align,spaceBefore=0,spaceAfter=0,
+                         splitLongWords=True,textColor=colors.black))
+    def asset(key):
+        value=layout.get(key) or ""
+        return io.BytesIO(base64.b64decode(value.split(",",1)[1])) if value else None
+    W,H=A4;left=58.4;right=W-56;body_w=right-left
+    year=s["year"]
+    event=invoice_event_name(fest.get("event_name") or org.get("event_name"),year)
+    subject=invoice_subject(s,org,event)
+    company=esc(s.get("company"))
+    c=(s.get("contact") or "").strip()
+    if c:company+="<br/>"+esc(c if c.lower().startswith(("z.h.","z. h.","zu händen")) else "z. H. "+c)
+    if s.get("address_addition"):company+="<br/>"+esc(s["address_addition"])
+    address=str(s.get("address") or "").replace("\r\n","\n").replace("\r","\n")
+    if "\n" not in address:address=address.replace(", ","\n")
+    if address:company+="<br/>"+esc(address)
+    greeting=invoice_greeting(s)
+    benefits=invoice_benefit_lines(s)
+    amount=invoice_euro(s["amount"])
+    commander=layout.get("commander_name","")
+    intro="im Namen der "+esc(invoice_organization_genitive(org["organization"]))+" bedanke ich mich sehr herzlich für die Unterstützung im Zuge unseres Feuerwehrfestes und bitte um Überweisung folgender Positionen:"
+    account=layout.get("account_holder") or org.get("organization")
+    ref=invoice_payment_reference(s,org,layout)
+    bank_due="<b>Fällig am:</b> "+esc(invoice_date_de(s["due_date"])) if s.get("due_date") else ""
+    footer1=" – ".join(x for x in (invoice_footer_address(org.get("address")),("Tel "+org["phone"]) if org.get("phone") else "") if x)
+    footer2=" · ".join(x for x in (("e-mail: "+org["email"]) if org.get("email") else "",("web: "+layout["website"]) if layout.get("website") else "") if x)
+    def footer(c,_doc=None):
+        a,b=para(esc(footer1),10,align=TA_CENTER),para(esc(footer2),10,align=TA_CENTER)
+        _,ah=a.wrap(body_w,1000);_,bh=b.wrap(body_w,1000)
+        a.drawOn(c,left,23+bh);b.drawOn(c,left,21)
+    # First measure all variable text. Use precise original letter coordinates whenever it fits.
+    recipient=para(company,11,True,leading=14.5)
+    cmd_title=para(esc(layout.get("commander_title") or "KOMMANDANT")+"<br/>"+esc(commander),9,True,leading=14.5)
+    cmd_fields=[]
+    for label,key in (("Tel:","commander_phone"),("Email:","commander_email"),("Bearbeiter:","editor_name")):
+        if layout.get(key):
+            cmd_fields.append((label,para(esc(layout[key]),9,leading=13)))
+    datep=para(esc(layout.get("place") or "Niederndorf")+" am, "+esc(invoice_date_de(s.get("invoice_date"))),11,align=TA_RIGHT)
+    subjectp=para("<b>Betreff:</b> &nbsp; "+esc(subject),11)
+    greetingp=para(esc(greeting))
+    introp=para(intro)
+    cols=[137,204,body_w-341]
+    heading=[para("Schaltung",12,True,TA_CENTER),para("Leistungen",12,True,TA_CENTER),para("Zwischensumme",12,True,TA_CENTER)]
+    # Separate paragraphs allow clean bullet alignment, hanging indents and
+    # row splitting for unusually long lists in the flexible PDF version.
+    benefit_style=ParagraphStyle("invoiceBenefit",fontName=normal,fontSize=10.5,leading=13,
+                                  alignment=TA_LEFT,leftIndent=55,bulletIndent=45,
+                                  firstLineIndent=0,spaceBefore=0,spaceAfter=0,
+                                  splitLongWords=True,textColor=colors.black)
+    benefit_paragraphs=[Paragraph(esc(x),benefit_style,bulletText="•") for x in benefits]
+    row=[para("Werbepaket "+esc(str(s.get("package") or "").upper()),11,True,TA_CENTER),
+         benefit_paragraphs,para(esc(amount),11,False,TA_CENTER)]
+    total1=para("Gesamtsumme:",11,True,TA_CENTER);total2=para(esc(amount),11,True,TA_CENTER)
+    signer=para(esc(commander or "Kommandant"),11,True)
+    # Compact bank block: account holder spans the page, followed by two aligned
+    # columns. The editable tax note remains a full-width, separate paragraph.
+    def bank_line(text):return para(text,10.5,leading=12.5)
+    bank_details=Table([
+        [bank_line("<b>Bankdaten:</b>"),""],
+        [bank_line(esc(account)),""],
+        [bank_line("<b>IBAN:</b> "+esc(org.get("iban"))),bank_line("<b>BIC:</b> "+esc(org.get("bic")))],
+        [bank_line("<b>Verwendungszweck:</b> "+esc(ref)),bank_line(bank_due) if bank_due else ""],
+    ],colWidths=[body_w*.60,body_w*.40],hAlign="LEFT",splitByRow=1,splitInRow=1,
+      style=TableStyle([("SPAN",(0,0),(1,0)),("SPAN",(0,1),(1,1)),
+        ("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),0),
+        ("RIGHTPADDING",(0,0),(-1,-1),0),("TOPPADDING",(0,0),(-1,-1),0),
+        ("BOTTOMPADDING",(0,0),(-1,-1),0),("RIGHTPADDING",(0,2),(0,3),12)]))
+    bank_parts=[bank_details,Spacer(1,5),para(esc(invoice_tax_note(org)),9,leading=11)]
+    def height(p,w):return p.wrap(w,10000)[1]
+    cmd_bottom=164+height(cmd_title,206)+14
+    cmd_positions=[]
+    for label,p in cmd_fields:
+        if label=="Bearbeiter:":cmd_bottom+=10
+        cmd_positions.append((label,p,cmd_bottom))
+        cmd_bottom+=max(13,height(p,right-398))+2
+    address_end=max(177+height(recipient,255),cmd_bottom)
+    date_top=max(293,address_end+23);subject_top=date_top+height(datep,body_w)+1
+    greeting_top=subject_top+height(subjectp,body_w)+14
+    intro_top=greeting_top+height(greetingp,body_w)+14
+    header_top=max(424,intro_top+height(introp,body_w)+25)
+    line_top=header_top+max(height(x,w-4) for x,w in zip(heading,cols))+1
+    content_top=line_top+14
+    def cell_height(cell,w):
+        return sum(height(p,w) for p in cell) if isinstance(cell,list) else height(cell,w)
+    row_h=max(cell_height(x,w-9) for x,w in zip(row,cols))
+    total_top=max(570,content_top+row_h+23)
+    signature_top=total_top+18
+    sign_top=signature_top+56
+    bank_top=max(678,sign_top+height(signer,body_w)+18)
+    bank_h=sum(height(part,body_w) for part in bank_parts)
+    # When extra payment/tax terms are present, recover unused vertical space before switching pages.
+    if bank_top+bank_h>780:
+        available=max(0,bank_top-(sign_top+height(signer,body_w)+10))
+        bank_top-=min(available,bank_top+bank_h-780)
+    footer_h=height(para(esc(footer1),10,align=TA_CENTER),body_w)+height(para(esc(footer2),10,align=TA_CENTER),body_w)
+    if bank_top+bank_h<=H-25-footer_h-6:
+        background=layout.get("background_pdf") or ""
+        use_background=bool(background and invoice_background_available() and
+                            date_top<=293.5 and total_top<=570 and bank_top+bank_h<=780)
+        buf=io.BytesIO();cv=canvas.Canvas(buf,pagesize=A4)
+        cv.setTitle(subject);cv.setAuthor(str(org["organization"]))
+        def draw(p,x,top,w):
+            ph=height(p,w);p.drawOn(cv,x,H-top-ph);return ph
+        if not use_background:
+            logo=asset("logo")
+            if logo:cv.drawImage(ImageReader(logo),56.2,H-57.8-96,width=206.9,height=96,preserveAspectRatio=True,anchor="sw",mask="auto")
+            else:draw(para(esc(org["organization"]),20,True),left,58,350)
+            draw(cmd_title,329.6,164,right-329.6)
+            for label,p,top in cmd_positions:
+                draw(para(esc(label),9,True),329.6,top,65);draw(p,398,top,right-398)
+        draw(recipient,left,177,255)
+        draw(datep,left,date_top,body_w)
+        draw(subjectp,left,subject_top,body_w);draw(greetingp,left,greeting_top,body_w);draw(introp,left,intro_top,body_w)
+        x=left
+        for p,w in zip(heading,cols):draw(p,x+2,header_top,w-4);x+=w
+        cv.setLineWidth(.6);cv.line(left,H-line_top,right,H-line_top)
+        x=left
+        for cell,w in zip(row,cols):
+            top=content_top
+            for p in (cell if isinstance(cell,list) else [cell]):
+                top+=draw(p,x+4,top,w-9)
+            x+=w
+        draw(total1,left+cols[0]+cols[1]*.27,total_top,cols[1]*.73)
+        draw(total2,left+cols[0]+cols[1],total_top,cols[2])
+        y=H-(total_top+16);cv.line(264,y,right,y);cv.line(264,y-2,right,y-2)
+        if not use_background:
+            if layout.get("use_signature") and layout.get("signature"):
+                cv.drawImage(ImageReader(asset("signature")),56.3,H-signature_top-50.2,width=139.1,height=50.2,preserveAspectRatio=True,anchor="sw",mask="auto")
+            draw(signer,left,sign_top,body_w)
+            footer(cv)
+        top=bank_top
+        for part in bank_parts:
+            top+=draw(part,left,top,body_w)
+        cv.showPage();cv.save()
+        return merge_invoice_background(buf.getvalue(),background,subject,str(org["organization"])) if use_background else buf.getvalue()
+    # Long addresses or many agreed benefits flow to further pages instead of being clipped.
+    buf=io.BytesIO();doc=SimpleDocTemplate(buf,pagesize=A4,leftMargin=left,rightMargin=W-right,topMargin=55,bottomMargin=max(70,footer_h+35),title=subject,author=str(org["organization"]))
+    flow=[]
+    logo=asset("logo")
+    if logo:
+        im=Image(logo,width=206.9,height=96,kind="proportional");im.hAlign="LEFT";flow.append(im)
+    else:flow.append(para(esc(org["organization"]),20,True))
+    right_text=esc(layout.get("commander_title"))+"<br/>"+esc(commander)
+    for label,key in (("Tel:","commander_phone"),("Email:","commander_email"),("Bearbeiter:","editor_name")):
+        if layout.get(key):right_text+="<br/>"+esc(label)+" "+esc(layout[key])
+    pair=Table([[recipient,para(right_text,9)]],colWidths=[body_w*.55,body_w*.45],style=[("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),0)])
+    flow.extend([Spacer(1,12),pair,Spacer(1,12),datep,subjectp,Spacer(1,12),greetingp,Spacer(1,12),introp,Spacer(1,20)])
+    table=Table([heading,row],colWidths=cols,repeatRows=1,splitByRow=1,splitInRow=1,
+          style=TableStyle([("LINEBELOW",(0,0),(-1,0),.6,colors.black),("VALIGN",(0,0),(-1,-1),"TOP"),("TOPPADDING",(0,1),(-1,1),12),("BOTTOMPADDING",(0,1),(-1,1),12)]))
+    flow.append(table)
+    totals=Table([["",total1,total2]],colWidths=cols,style=[("LINEBELOW",(1,0),(2,0),1,colors.black)])
+    flow.extend([Spacer(1,15),totals,Spacer(1,12)])
+    sign=[]
+    if layout.get("use_signature") and layout.get("signature"):
+        im=Image(asset("signature"),width=139.1,height=50.2,kind="proportional");im.hAlign="LEFT";sign.append(im)
+    else:sign.append(Spacer(1,45))
+    sign.append(signer);flow.append(KeepTogether(sign));flow.append(Spacer(1,18))
+    # Keep ordinary payment details together; very long custom tax notes may flow.
+    if bank_h<200:
+        flow.append(KeepTogether(bank_parts))
+    else:
+        flow.extend(bank_parts)
+    doc.build(flow,onFirstPage=footer,onLaterPages=footer)
+    return buf.getvalue()
+
+
+# SMTP settings are stored only in the private SQLite database (and its backups).
+MAIL_DEFAULTS={"host":"","port":587,"security":"starttls","username":"","password":"","sender":"","sender_name":"","signature":""}
+
+
+def mail_settings(conn):
+    row=conn.execute("SELECT config FROM mail_settings WHERE id=1").fetchone()
+    return {**MAIL_DEFAULTS,**(json.loads(row["config"]) if row else {})}
+
+
+def mail_ready(cfg):
+    return bool(cfg["host"] and cfg["sender"] and cfg["username"] and cfg["password"])
+
+
+def valid_mail_address(value):
+    if not isinstance(value,str) or len(value)>254 or not re.fullmatch(r"[^\s<>@,;]+@[^\s<>@,;]+\.[^\s<>@,;]+",value):
+        raise ValueError("Bitte eine gültige einzelne E-Mail-Adresse eingeben.")
+    try:
+        Address(addr_spec=value)
+    except (ValueError,TypeError):
+        raise ValueError("Bitte eine gültige E-Mail-Adresse eingeben.")
+    return value
+
+
+@app.get("/api/mail/settings")
+@require_user
+def api_mail_settings_get():
+    if request.user["role"]!="admin":
+        return jsonify(error="Nur Administratoren können E-Mail-Einstellungen einsehen."),403
+    with db_connect() as conn:
+        cfg=mail_settings(conn)
+    ready=mail_ready(cfg)
+    cfg.pop("password")
+    return jsonify(settings=cfg,configured=ready)
+
+
+@app.put("/api/mail/settings")
+@require_user
+def api_mail_settings_put():
+    if request.user["role"]!="admin":
+        return jsonify(error="Nur Administratoren können E-Mail-Einstellungen ändern."),403
+    data=request.get_json(silent=True) or {}
+    if not isinstance(data,dict):
+        return jsonify(error="Ungültige Einstellungen."),400
+    try:
+        with db_connect() as conn:
+            cfg=mail_settings(conn)
+            for key,limit in (("host",253),("sender",254),("sender_name",250),("username",254),("signature",4000)):
+                value=data.get(key,cfg[key])
+                if not isinstance(value,str) or len(value)>limit or (key!="signature" and ("\n" in value or "\r" in value)):
+                    raise ValueError("Ungültiges Feld in den E-Mail-Einstellungen.")
+                cfg[key]=value.strip()
+            if cfg["host"] and not re.fullmatch(r"[a-zA-Z0-9.-]+",cfg["host"]):
+                raise ValueError("SMTP-Server ohne http:// oder Port eingeben.")
+            if cfg["sender"]:valid_mail_address(cfg["sender"])
+            cfg["port"]=int(data.get("port",cfg["port"]))
+            cfg["security"]=data.get("security",cfg["security"])
+            if cfg["security"] not in ("ssl","starttls") or cfg["port"] not in (465,587,25,2525):
+                raise ValueError("Bitte einen verschlüsselten SMTP-Zugang und gültigen Port auswählen.")
+            password=data.get("password","")
+            if not isinstance(password,str) or len(password)>2048:
+                raise ValueError("Ungültiges SMTP-Passwort.")
+            if data.get("clear_password") is True:cfg["password"]=""
+            if password:cfg["password"]=password
+            conn.execute("INSERT INTO mail_settings(id,config) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET config=excluded.config",(json.dumps(cfg,ensure_ascii=False),))
+        return jsonify(ok=True,configured=mail_ready(cfg))
+    except (ValueError,TypeError,OverflowError) as exc:
+        return jsonify(error=str(exc)),400
+
+
+def invoice_mail_data(conn,sponsor_id):
+    s=conn.execute("SELECT * FROM sponsors WHERE id=?",(sponsor_id,)).fetchone()
+    if not s:raise LookupError("Sponsor nicht gefunden.")
+    if not s.get("invoice_number"):raise ValueError("Bitte zuerst die Rechnung öffnen.")
+    org=conn.execute("SELECT * FROM app_settings WHERE id=1").fetchone()
+    if not org.get("address") or not org.get("iban"):
+        raise ValueError("Bitte zuerst Adresse und IBAN ergänzen.")
+    return s,org,get_invoice_layout(conn),fest_config(conn,s["year"]),mail_settings(conn)
+
+
+def draft_invoice_mail(s,org,layout,fest,cfg):
+    event=invoice_event_name(fest.get("event_name") or org.get("event_name"),s["year"])
+    informal=s.get("salutation_mode")=="du" and bool((s.get("contact") or "").strip())
+    thanks="vielen Dank für deine Unterstützung unseres Feuerwehrfestes. Anbei sende ich dir die Rechnung für dein Sponsoring." if informal else "vielen Dank für Ihre Unterstützung unseres Feuerwehrfestes. Anbei sende ich Ihnen die Rechnung für Ihr Sponsoring."
+    signature=cfg["signature"] or "\n".join(x for x in (layout.get("editor_name"),org.get("organization"),org.get("email"),org.get("phone")) if x)
+    return {"recipient":s.get("email") or "","subject":invoice_subject(s,org,event),"body":invoice_greeting(s)+"\n\n"+thanks+"\n\nMit freundlichen Grüßen\n"+signature,"filename":invoice_filename(s,org),"configured":mail_ready(cfg),"sender":cfg["sender"]}
+
+
+@app.get("/api/sponsors/<int:sponsor_id>/invoice-mail")
+@require_user
+def api_invoice_mail_draft(sponsor_id):
+    try:
+        with db_connect() as conn:
+            args=invoice_mail_data(conn,sponsor_id)
+        return jsonify(draft=draft_invoice_mail(*args))
+    except LookupError as exc:
+        return jsonify(error=str(exc)),404
+    except ValueError as exc:
+        return jsonify(error=str(exc)),400
+
+
+@app.post("/api/sponsors/<int:sponsor_id>/invoice-mail")
+@require_user
+def api_invoice_mail_send(sponsor_id):
+    data=request.get_json(silent=True) or {}
+    try:
+        if not isinstance(data,dict):raise ValueError("Ungültiger Entwurf.")
+        recipient=valid_mail_address(data.get("recipient",""))
+        subject=data.get("subject","")
+        body=data.get("body","")
+        if not isinstance(subject,str) or not subject.strip() or len(subject)>300 or "\r" in subject or "\n" in subject:
+            raise ValueError("Bitte einen gültigen Betreff eingeben.")
+        if not isinstance(body,str) or not body.strip() or len(body)>18000:
+            raise ValueError("Bitte einen gültigen Nachrichtentext eingeben.")
+        with db_connect() as conn:
+            s,org,layout,fest,cfg=invoice_mail_data(conn,sponsor_id)
+        if not mail_ready(cfg):raise ValueError("E-Mail-Versand bitte zuerst in den Einstellungen einrichten.")
+        message=EmailMessage()
+        message["From"]=Address(cfg["sender_name"] or org["organization"],addr_spec=cfg["sender"])
+        message["To"]=recipient
+        message["Subject"]=subject.strip()
+        message.set_content(body)
+    except LookupError as exc:
+        return jsonify(error=str(exc)),404
+    except (ValueError,TypeError) as exc:
+        return jsonify(error=str(exc)),400
+    try:
+        content=invoice_pdf(s,org,layout,fest)
+        message.add_attachment(content,maintype="application",subtype="pdf",filename=invoice_filename(s,org))
+    except Exception:
+        return jsonify(error="Rechnung konnte nicht als PDF erstellt werden. Es wurde nichts versendet."),503
+    try:
+        context=ssl.create_default_context()
+        smtp=smtplib.SMTP_SSL(cfg["host"],cfg["port"],timeout=20,context=context) if cfg["security"]=="ssl" else smtplib.SMTP(cfg["host"],cfg["port"],timeout=20)
+        with smtp as server:
+            if cfg["security"]=="starttls":
+                server.ehlo();server.starttls(context=context);server.ehlo()
+            server.login(cfg["username"],cfg["password"])
+            refused=server.send_message(message)
+            if refused:raise smtplib.SMTPException("Recipient refused")
+    except (OSError,smtplib.SMTPException,ValueError):
+        return jsonify(error="Versand konnte nicht bestätigt werden. SMTP-Einstellungen und Postfach prüfen, bevor du erneut sendest."),502
+    return jsonify(ok=True)
+
+
+@app.get("/api/sponsors/<int:sponsor_id>/invoice.pdf")
+@require_user
+def api_sponsor_invoice_pdf(sponsor_id):
+    if not invoice_pdf_available():
+        return jsonify(error="PDF-Direktexport nicht verfügbar. Bitte Druckansicht verwenden."),503
+    with db_connect() as conn:
+        s=conn.execute("SELECT * FROM sponsors WHERE id=?",(sponsor_id,)).fetchone()
+        if not s:
+            return jsonify(error="Sponsor nicht gefunden."),404
+        if not s.get("invoice_number"):
+            return jsonify(error="Bitte zuerst eine Rechnungsnummer in der App erstellen."),409
+        org=conn.execute("SELECT * FROM app_settings WHERE id=1").fetchone()
+        if not org.get("address") or not org.get("iban"):
+            return jsonify(error="Bitte zuerst Adresse und IBAN in den Einstellungen ergänzen."),400
+        layout=get_invoice_layout(conn);fest=fest_config(conn,s["year"])
+    try:
+        content=invoice_pdf(s,org,layout,fest)
+    except Exception:
+        return jsonify(error="PDF konnte nicht erstellt werden. Bitte Druckansicht verwenden."),500
+    filename=invoice_filename(s,org)
+    return Response(content,mimetype="application/pdf",headers={"Content-Disposition":"attachment; filename=\"Rechnung.pdf\"; filename*=UTF-8''"+quote(filename,safe="")})
+
+
+@app.get("/api/sponsors/<int:sponsor_id>/invoice-preview/<int:page_number>")
+@require_user
+def api_sponsor_invoice_preview(sponsor_id,page_number):
+    if not invoice_preview_available():
+        return jsonify(error="Ganzseitenvorschau benötigt Poppler und die PDF-Pakete."),503
+    if page_number<1:
+        return jsonify(error="Seite nicht vorhanden."),404
+    with db_connect() as conn:
+        s=conn.execute("SELECT * FROM sponsors WHERE id=?",(sponsor_id,)).fetchone()
+        if not s:
+            return jsonify(error="Sponsor nicht gefunden."),404
+        if not s.get("invoice_number"):
+            return jsonify(error="Bitte zuerst eine Rechnung in der App erstellen."),409
+        org=conn.execute("SELECT * FROM app_settings WHERE id=1").fetchone()
+        if not org.get("address") or not org.get("iban"):
+            return jsonify(error="Bitte zuerst Adresse und IBAN in den Einstellungen ergänzen."),400
+        layout=get_invoice_layout(conn);fest=fest_config(conn,s["year"])
+    try:
+        content=invoice_pdf(s,org,layout,fest)
+        image,count=invoice_page_image(content,page_number)
+    except IndexError:
+        return jsonify(error="Seite nicht vorhanden."),404
+    except Exception:
+        return jsonify(error="Ganzseitenvorschau konnte nicht erstellt werden. Bitte PDF speichern."),500
+    return Response(image,mimetype="image/jpeg",headers={"X-FFNDF-Page-Count":str(count),"Cache-Control":"no-store"})
 
 
 @app.get("/api/settings")
@@ -453,18 +1826,25 @@ def api_settings_get():
 @app.put("/api/settings")
 @require_user
 def api_settings_put():
+    if request.user["role"] != "admin":
+        return jsonify(error="Nur Administratoren können die Organisationseinstellungen ändern."), 403
     data = (request.get_json(silent=True) or {}).get("settings", {})
+    if not isinstance(data,dict):
+        return jsonify(error="Ungültige Einstellungen."),400
+    if "show_invoice_number" in data and not isinstance(data["show_invoice_number"],bool):
+        return jsonify(error="Ungültige Rechnungsnummer-Einstellung."),400
     with db_connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                """UPDATE app_settings SET organization=%s,event_name=%s,address=%s,email=%s,phone=%s,iban=%s,bic=%s,bank=%s,
-                   invoice_prefix=%s,tax_note=%s,default_due_days=%s WHERE id=1""",
+                """UPDATE app_settings SET organization=?,event_name=?,address=?,email=?,phone=?,iban=?,bic=?,bank=?,
+                   invoice_prefix=?,tax_note=?,default_due_days=?,
+                   show_invoice_number=COALESCE(?,show_invoice_number) WHERE id=1""",
                 (
                     str(data.get("organization", "Feuerwehr Niederndorf")), str(data.get("event_name", "Jährliches Feuerwehrfest")),
                     str(data.get("address", "")), str(data.get("email", "")), str(data.get("phone", "")),
                     str(data.get("iban", "")), str(data.get("bic", "")), str(data.get("bank", "")),
-                    str(data.get("invoice_prefix", str(date.today().year))), str(data.get("tax_note", "")),
-                    int(data.get("default_due_days", 14)),
+                    str(data.get("invoice_prefix", "")), invoice_tax_note(data),
+                    int(data.get("default_due_days", 14)), data.get("show_invoice_number"),
                 ),
             )
         conn.commit()
@@ -475,22 +1855,44 @@ def api_settings_put():
 @require_user
 def api_rollover():
     data = request.get_json(silent=True) or {}
-    from_year = int(data.get("from_year", date.today().year))
-    to_year = int(data.get("to_year", from_year + 1))
+    try:
+        from_year = int(data.get("from_year", date.today().year))
+        to_year = int(data.get("to_year", from_year + 1))
+        if not (2000 <= from_year <= 2100 and 2000 <= to_year <= 2100 and from_year != to_year):
+            raise ValueError()
+    except (ValueError,TypeError):
+        return jsonify(error="Bitte ein gültiges anderes Jahr auswählen."),400
     with db_connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM sponsors WHERE year=%s ORDER BY id", (from_year,))
+            cur.execute("BEGIN IMMEDIATE")
+            cur.execute("SELECT * FROM sponsors WHERE year=? ORDER BY id", (from_year,))
             source = cur.fetchall()
+            use_target = data.get("use_target_packages") is True
+            if use_target and not cur.execute("SELECT 1 FROM fest_years WHERE year=?", (to_year,)).fetchone():
+                return jsonify(error="Bitte zuerst die Fest- und Paketeinstellungen des Zieljahres speichern."), 409
+            ensure_fest_year(conn, to_year)
+            target_config = fest_config(conn, to_year)
             count = 0
             for s in source:
-                cur.execute("SELECT 1 FROM sponsors WHERE year=%s AND lower(company)=lower(%s)", (to_year, s["company"]))
+                cur.execute("SELECT 1 FROM sponsors WHERE year=? AND lower(company)=lower(?)", (to_year, s["company"]))
                 if cur.fetchone():
                     continue
+                template = target_config["packages"].get(s["package"])
+                apply_template = use_target and template is not None
+                amount = template["amount"] if apply_template else s["amount"]
+                benefits = "\n".join(template["benefits"]) if apply_template else s["benefits"]
+                due = (target_config["payment_due"] or None) if apply_template else None
                 cur.execute(
-                    """INSERT INTO sponsors(year,company,contact,phone,email,address,package,amount,status,paid,benefits,notes,updated_by)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE,%s,%s,%s)""",
-                    (to_year,s["company"],s["contact"],s["phone"],s["email"],s["address"],s["package"],s["amount"],STATUSES[0],s["benefits"],s["notes"],request.user["display_name"]),
+                    """INSERT INTO sponsors(year,company,contact,phone,email,address,package,amount,status,paid,benefits,notes,due_date,updated_by)
+                       VALUES (?,?,?,?,?,?,?,?,?,FALSE,?,?,?,?)""",
+                    (to_year,s["company"],s["contact"],s["phone"],s["email"],s["address"],s["package"],amount,STATUSES[0],benefits,s["notes"],due,request.user["display_name"]),
                 )
+                new_id = cur.lastrowid
+                cur.execute("UPDATE sponsors SET invoice_salutation=?,address_addition=?,salutation_mode=? WHERE id=?", (s.get("invoice_salutation",""),s.get("address_addition",""),s.get("salutation_mode","sie"),new_id))
+                cur.execute("""INSERT INTO sponsor_logos(sponsor_id,digest,filename)
+                               SELECT ?,digest,filename FROM sponsor_logos WHERE sponsor_id=?""", (new_id, s["id"]))
+                if cur.rowcount:
+                    cur.execute("UPDATE sponsors SET logo_received=1 WHERE id=?", (new_id,))
                 count += 1
         conn.commit()
     return jsonify(ok=True, count=count)
@@ -502,20 +1904,147 @@ def api_export():
     year = int(request.args.get("year", date.today().year))
     with db_connect() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM sponsors WHERE year=%s ORDER BY lower(company)", (year,))
+            cur.execute(SPONSOR_LIST_SQL, (year,))
             rows = cur.fetchall()
     out = io.StringIO()
     writer = csv.writer(out, delimiter=";")
-    writer.writerow(["Firma","Ansprechpartner","Telefon","E-Mail","Adresse","Paket","Betrag","Status","Bezahlt","Zahlungsdatum","Rechnungsnummer","Rechnungsdatum","Fällig am","Gegenleistungen","Notizen","Bearbeitet von"])
+    writer.writerow(["Firma","Ansprechpartner","Telefon","E-Mail","Adresse","Paket","Betrag","Status","Bezahlt","Zahlungsdatum","Rechnungsnummer","Rechnungsdatum","Fällig am","Gegenleistungen","Notizen","Bearbeitet von","Zahlungseingang EUR","Erledigte Werbeleistungen","Logo vorhanden","Logo-Datei","Adresszusatz","Anrede"])
     for r in rows:
-        writer.writerow([r["company"],r["contact"],r["phone"],r["email"],r["address"],r["package"],r["amount"],r["status"],"Ja" if r["paid"] else "Nein",r["payment_date"] or "",r["invoice_number"],r["invoice_date"] or "",r["due_date"] or "",r["benefits"],r["notes"],r["updated_by"]])
+        writer.writerow([csv_text(r["company"]),csv_text(r["contact"]),csv_text(r["phone"]),csv_text(r["email"]),csv_text(r["address"]),r["package"],str(r["amount"]).replace(".",","),csv_text(r["status"]),"Ja" if r["paid"] else "Nein",r["payment_date"] or "",csv_text(r["invoice_number"]),r["invoice_date"] or "",r["due_date"] or "",csv_text(r["benefits"]),csv_text(r["notes"]),csv_text(r["updated_by"]),str(sponsor_dict(r)["received_amount"]).replace(".",","),csv_text(", ".join(sponsor_dict(r)["completed_benefits"])),"Ja" if r.get("logo_received") or r.get("logo_name") else "Nein",csv_text(r.get("logo_name") or ""),csv_text(r.get("address_addition") or ""),r.get("salutation_mode","sie")])
     return Response("\ufeff" + out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f'attachment; filename="sponsoren-{year}.csv"'})
 
 
-INDEX_HTML = '<!doctype html>\n<html lang="de">\n<head>\n  <meta charset="utf-8" />\n  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />\n  <meta name="theme-color" content="#a71d2a" />\n  <meta name="apple-mobile-web-app-capable" content="yes" />\n  <meta name="apple-mobile-web-app-status-bar-style" content="default" />\n  <meta name="apple-mobile-web-app-title" content="FF Sponsoring" />\n  <title>FF Niederndorf · Sponsoring</title>\n  <link rel="manifest" href="/manifest.json" />\n  <link rel="stylesheet" href="/styles.css" />\n</head>\n<body>\n<div id="toast" class="toast"></div>\n<section id="loginView" class="login-shell">\n  <div class="login-card card">\n    <div class="brand-mark">FF</div>\n    <p class="eyebrow">Feuerwehr Niederndorf</p>\n    <h1>Sponsoring Feuerwehrfest</h1>\n    <p class="muted intro">Gemeinsame Verwaltung für Sponsoren, Zahlungen, Rechnungen und Jahresübersicht.</p>\n    <div class="login-tabs"><button id="showLogin" class="primary">Anmelden</button><button id="showRegister" class="secondary">Konto anlegen</button></div>\n    <form id="loginForm">\n      <label>E-Mail<input id="loginEmail" type="email" autocomplete="email" required /></label>\n      <label>Passwort<input id="loginPassword" type="password" autocomplete="current-password" required /></label>\n      <button class="primary full" type="submit">Anmelden</button>\n    </form>\n    <form id="registerForm" class="hidden">\n      <label>Name<input id="regName" required /></label>\n      <label>E-Mail<input id="regEmail" type="email" required /></label>\n      <label>Passwort<input id="regPassword" type="password" minlength="8" required /></label>\n      <p class="hint">Es können maximal zwei Benutzer angelegt werden.</p>\n      <button class="primary full" type="submit">Konto anlegen</button>\n    </form>\n  </div>\n</section>\n\n<div id="appView" class="app hidden">\n  <aside class="sidebar">\n    <div class="sidebar-brand"><span class="brand-mark small">FF</span><div><b>Niederndorf</b><small>Sponsoring</small></div></div>\n    <nav>\n      <button data-view="dashboard" class="nav-btn active">Übersicht</button>\n      <button data-view="sponsors" class="nav-btn">Sponsoren</button>\n      <button data-view="settings" class="nav-btn">Einstellungen</button>\n    </nav>\n    <div class="sidebar-bottom"><small id="userName"></small><button id="logoutBtn" class="ghost">Abmelden</button></div>\n  </aside>\n\n  <main class="main">\n    <header class="topbar">\n      <div><p id="pageSub" class="eyebrow">Jährliches Feuerwehrfest</p><h1 id="pageTitle">Sponsoring im Überblick</h1></div>\n      <div class="top-actions"><select id="yearSelect"></select><button id="addSponsorTop" class="primary">+ Sponsor</button></div>\n    </header>\n\n    <div class="mobile-nav">\n      <button data-view="dashboard" class="nav-btn active">Übersicht</button>\n      <button data-view="sponsors" class="nav-btn">Sponsoren</button>\n      <button data-view="settings" class="nav-btn">Einstellungen</button>\n    </div>\n\n    <section id="dashboardView" class="view">\n      <div class="stats">\n        <article class="stat card"><span>Sponsoren</span><strong id="statSponsors">0</strong><small>im aktuellen Jahr</small></article>\n        <article class="stat card"><span>Zugesagt</span><strong id="statPledged">€ 0</strong><small>bestätigte Sponsorings</small></article>\n        <article class="stat card"><span>Bezahlt</span><strong id="statPaid">€ 0</strong><small>bereits eingegangen</small></article>\n        <article class="stat card"><span>Offen</span><strong id="statOpen">€ 0</strong><small>noch ausständig</small></article>\n      </div>\n      <div class="grid2">\n        <article class="card pad"><div class="section-head"><div><p class="eyebrow">Fortschritt</p><h2>Status</h2></div></div><div id="statusBars"></div></article>\n        <article class="card pad"><div class="section-head"><div><p class="eyebrow">Pakete</p><h2>Sponsoring-Pakete</h2></div></div>\n          <div class="packages"><div><b>Bronze</b><span>125 €</span></div><div><b>Silber</b><span>150 €</span></div><div><b>Gold</b><span>300 €</span></div></div>\n        </article>\n      </div>\n      <article class="card pad"><div class="section-head"><div><p class="eyebrow">Zuletzt bearbeitet</p><h2>Aktuelle Sponsoren</h2></div><button id="goSponsors" class="link-btn">Alle</button></div><div id="recentSponsors" class="recent"></div></article>\n    </section>\n\n    <section id="sponsorsView" class="view hidden">\n      <div class="toolbar card">\n        <input id="searchInput" placeholder="Firma oder Ansprechpartner suchen…" />\n        <select id="statusFilter"><option value="">Alle Status</option></select>\n        <button id="exportBtn" class="secondary">CSV</button>\n        <button id="rolloverBtn" class="secondary">Jahr übernehmen</button>\n        <button id="addSponsorBtn" class="primary">+ Sponsor</button>\n      </div>\n      <div class="card table-wrap"><table><thead><tr><th>Firma</th><th>Paket</th><th>Betrag</th><th>Status</th><th>Zahlung</th><th>Rechnung</th><th></th></tr></thead><tbody id="sponsorsBody"></tbody></table></div>\n    </section>\n\n    <section id="settingsView" class="view hidden">\n      <div class="settings-grid">\n        <form id="settingsForm" class="card pad">\n          <p class="eyebrow">Organisation & Rechnungen</p><h2>Feuerwehr Niederndorf</h2>\n          <div class="row2"><label>Organisation<input id="setOrganization" /></label><label>Veranstaltung<input id="setEventName" /></label></div>\n          <label>Adresse<textarea id="setAddress"></textarea></label>\n          <div class="row2"><label>E-Mail<input id="setEmail" type="email" /></label><label>Telefon<input id="setPhone" /></label></div>\n          <div class="row2"><label>IBAN<input id="setIban" /></label><label>BIC<input id="setBic" /></label></div>\n          <div class="row2"><label>Bank<input id="setBank" /></label><label>Rechnungs-Präfix<input id="setPrefix" /></label></div>\n          <label>Zahlungsziel (Tage)<input id="setDueDays" type="number" min="0" /></label>\n          <label>Rechnungshinweis<textarea id="setTaxNote"></textarea></label>\n          <button class="primary" type="submit">Einstellungen speichern</button>\n        </form>\n        <form id="passwordForm" class="card pad compact-form">\n          <p class="eyebrow">Sicherheit</p><h2>Passwort ändern</h2>\n          <label>Aktuelles Passwort<input id="pwCurrent" type="password" /></label>\n          <label>Neues Passwort<input id="pwNew" type="password" minlength="8" /></label>\n          <button class="secondary" type="submit">Passwort ändern</button>\n        </form>\n      </div>\n    </section>\n  </main>\n</div>\n\n<dialog id="sponsorDialog">\n  <form id="sponsorForm" class="dialog-card">\n    <div class="dialog-head"><div><h2 id="dialogTitle">Sponsor hinzufügen</h2><p class="muted">Kontaktdaten, Paket und Zahlungsstatus</p></div><button type="button" id="closeDialog" class="icon-btn">×</button></div>\n    <input type="hidden" id="spId" />\n    <div class="form-grid">\n      <label class="span2">Firma *<input id="spCompany" required /></label>\n      <label>Ansprechpartner<input id="spContact" /></label><label>Telefon<input id="spPhone" /></label>\n      <label>E-Mail<input id="spEmail" type="email" /></label><label>Adresse<input id="spAddress" /></label>\n      <label>Paket<select id="spPackage"><option>Bronze</option><option>Silber</option><option>Gold</option></select></label><label>Betrag (€)<input id="spAmount" type="number" step="0.01" min="0" /></label>\n      <label>Status<select id="spStatus"></select></label><label class="checkbox-line"><input id="spPaid" type="checkbox" /> <span id="paidLabel">Nein</span></label>\n      <label>Zahlungsdatum<input id="spPaymentDate" type="date" /></label><label>Fällig am<input id="spDueDate" type="date" /></label>\n      <label class="span2">Gegenleistungen · individuell anpassbar<textarea id="spBenefits" rows="5"></textarea></label>\n      <label class="span2">Notizen<textarea id="spNotes" rows="4"></textarea></label>\n    </div>\n    <div id="documentActions" class="document-actions hidden"><button type="button" id="printInvoice" class="secondary">Rechnung</button><button type="button" id="printReceipt" class="secondary">Zahlungsbestätigung</button></div>\n    <div class="dialog-actions"><button type="button" id="deleteSponsor" class="danger hidden">Löschen</button><span class="spacer"></span><button type="button" id="closeDialog2" class="secondary">Abbrechen</button><button type="submit" class="primary">Speichern</button></div>\n  </form>\n</dialog>\n\n<script src="/app.js"></script>\n</body>\n</html>\n'
-STYLES_CSS = ':root{--bg:#f5f1eb;--surface:#fffdf9;--surface2:#f0ebe4;--text:#211d1b;--muted:#726a65;--line:#ddd4cb;--accent:#a71d2a;--accent2:#861620;--ok:#2e6b4f;--warn:#9a5b17;--danger:#a71d2a;--shadow:0 16px 42px rgba(45,34,28,.08);font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text);background:var(--bg)}*{box-sizing:border-box}html,body{margin:0;min-width:320px;min-height:100%;background:var(--bg);color:var(--text)}button,input,select,textarea{font:inherit}.hidden{display:none!important}.card{background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}.pad{padding:22px}.eyebrow{text-transform:uppercase;letter-spacing:.12em;font-size:11px;font-weight:800;color:var(--accent);margin:0}.muted{color:var(--muted)}.hint{font-size:.84rem;color:var(--muted);line-height:1.45}.brand-mark{width:52px;height:52px;border-radius:16px;background:var(--accent);color:white;display:grid;place-items:center;font-weight:800;margin-bottom:18px}.brand-mark.small{width:42px;height:42px;border-radius:13px;margin:0}.login-shell{min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at top left,#f7e7e8 0,transparent 34%),var(--bg)}.login-card{width:min(470px,100%);padding:30px}.login-card h1{font-size:30px;margin:5px 0 8px}.intro{line-height:1.55;margin-bottom:20px}.login-tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:18px}label{display:flex;flex-direction:column;gap:7px;font-size:.9rem;font-weight:700;margin-bottom:14px}input,select,textarea{border:1px solid var(--line);border-radius:12px;padding:11px 12px;background:#fff;color:var(--text);outline:none;min-height:42px}textarea{resize:vertical;line-height:1.4}input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(167,29,42,.1)}button{border:0;border-radius:11px;padding:10px 14px;font-weight:750;cursor:pointer}.primary{background:var(--accent);color:#fff}.primary:hover{background:var(--accent2)}.secondary{background:#fff;color:var(--accent);border:1px solid var(--accent)}.ghost{background:#332d29;color:#fff}.danger{background:var(--accent);color:#fff}.link-btn{background:transparent;color:var(--accent);padding:6px}.full{width:100%}.compact{padding:7px 10px}.app{min-height:100vh;display:grid;grid-template-columns:250px 1fr}.sidebar{background:#211d1b;color:#fff;padding:28px 18px;display:flex;flex-direction:column;gap:30px;position:sticky;top:0;height:100vh}.sidebar-brand{display:flex;gap:12px;align-items:center;padding:0 8px}.sidebar-brand small{display:block;color:#bdb5b0;margin-top:2px}.sidebar nav{display:flex;flex-direction:column;gap:6px}.nav-btn{text-align:left;background:transparent;color:#cfc7c2;padding:12px 14px;border-radius:12px}.nav-btn.active,.nav-btn:hover{background:var(--accent);color:#fff}.sidebar-bottom{margin-top:auto;border-top:1px solid #3a3430;padding:18px 8px 2px;display:grid;gap:8px}.sidebar-bottom small{color:#cfc7c2}.main{min-width:0}.topbar{padding:30px 34px 20px;display:flex;align-items:flex-end;justify-content:space-between;gap:20px}.topbar h1{font-size:30px;margin:2px 0 0}.top-actions{display:flex;gap:10px;align-items:center}.top-actions select{width:126px}.mobile-nav{display:none}.view{padding:12px 34px 42px}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:8px 0 18px}.stat{padding:19px}.stat span,.stat small{display:block;color:var(--muted);font-size:12px}.stat strong{display:block;font-size:23px;margin:3px 0}.grid2{display:grid;grid-template-columns:1fr 1.15fr;gap:18px;margin-bottom:18px}.section-head{display:flex;justify-content:space-between;align-items:center}.section-head h2{font-size:21px;margin:3px 0 18px}.packages{display:grid;gap:14px}.packages div{display:flex;justify-content:space-between;padding:13px 14px;border:1px solid var(--line);border-radius:12px;background:#fff}.status-row{display:grid;grid-template-columns:155px 1fr 34px;gap:10px;align-items:center;margin:12px 0;font-size:.9rem}.bar{height:10px;background:var(--surface2);border-radius:99px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent);border-radius:99px}.recent{display:flex;flex-direction:column}.recent-item{border:0;border-bottom:1px solid var(--line);background:transparent;display:grid;grid-template-columns:40px 1fr auto;gap:12px;align-items:center;padding:12px 0;text-align:left;color:var(--text)}.recent-item:last-child{border-bottom:0}.recent-item small{display:block;color:var(--muted);margin-top:2px}.company-bubble{width:40px;height:40px;border-radius:12px;background:var(--surface2);display:grid;place-items:center;font-weight:800}.badge{display:inline-flex;align-items:center;border-radius:99px;padding:5px 9px;background:var(--surface2);font-size:.78rem;font-weight:750}.badge.ok{background:#e6f1eb;color:var(--ok)}.badge.warn{background:#fff0d7;color:var(--warn)}.toolbar{display:flex;gap:10px;padding:12px;margin-bottom:14px;box-shadow:none}.toolbar input{flex:1;min-width:180px}.table-wrap{overflow:auto;box-shadow:none}table{border-collapse:collapse;width:100%;min-width:900px}th,td{text-align:left;padding:13px 14px;border-bottom:1px solid var(--line);font-size:.9rem}th{font-size:.78rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);background:var(--surface2)}td small{display:block;color:var(--muted);margin-top:3px}.settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}.compact-form{align-self:start}.toast{position:fixed;right:18px;top:18px;z-index:2000;background:#211d1b;color:#fff;padding:12px 16px;border-radius:10px;opacity:0;transform:translateY(-8px);pointer-events:none;transition:.2s}.toast.show{opacity:1;transform:translateY(0)}\n/* Sponsor dialog: opaque, readable and iPhone friendly */\ndialog{border:1px solid var(--line);padding:0;border-radius:20px;max-width:700px;width:calc(100% - 24px);max-height:88dvh;background:var(--surface);color:var(--text);box-shadow:0 28px 80px rgba(20,14,12,.32);overflow:auto}dialog::backdrop{background:rgba(18,12,10,.72);backdrop-filter:blur(2px)}.dialog-card{padding:24px;background:var(--surface)}.dialog-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:18px}.dialog-head h2{margin:0}.icon-btn{background:var(--surface2);font-size:26px;line-height:1;padding:5px 10px}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.span2{grid-column:span 2}.checkbox-line{flex-direction:row;align-items:center;gap:10px;padding-top:28px}.checkbox-line input{width:22px;height:22px}.document-actions{display:flex;gap:8px;padding:16px 0;border-top:1px solid var(--line)}.dialog-actions{display:flex;gap:10px;align-items:center;padding-top:14px;border-top:1px solid var(--line);position:sticky;bottom:0;background:var(--surface);padding-bottom:max(10px,env(safe-area-inset-bottom))}.spacer{flex:1}\n@media(max-width:980px){.app{grid-template-columns:1fr}.sidebar{display:none}.mobile-nav{display:flex;padding:0 20px 14px;gap:6px;overflow:auto}.mobile-nav .nav-btn{white-space:nowrap;color:var(--text);border:1px solid transparent}.mobile-nav .nav-btn.active{background:#f6e3e5;color:var(--accent);border-color:#ecc8cc}.topbar{padding:22px 20px 16px;align-items:flex-start}.view{padding:6px 20px 32px}.stats{grid-template-columns:1fr 1fr}.grid2,.settings-grid{grid-template-columns:1fr}}\n@media(max-width:620px){.topbar{display:grid;padding-left:14px;padding-right:14px}.topbar h1{font-size:25px}.top-actions{width:100%}.top-actions button{flex:1}.mobile-nav{padding-left:14px;padding-right:14px}.view{padding-left:14px;padding-right:14px}.stats{grid-template-columns:1fr}.toolbar{display:grid}.form-grid,.row2{grid-template-columns:1fr}.span2{grid-column:auto}.document-actions{display:grid}.status-row{grid-template-columns:125px 1fr 26px;font-size:.82rem}dialog{position:fixed;inset:auto 0 0 0;margin:0;width:100vw;max-width:none;max-height:88dvh;border-radius:22px 22px 0 0}.dialog-card{padding:20px 16px calc(16px + env(safe-area-inset-bottom))}.dialog-actions{flex-wrap:wrap}.dialog-actions .spacer{display:none}.dialog-actions button{flex:1;min-width:105px}.recent-item{grid-template-columns:38px 1fr}.recent-item .badge{grid-column:2;justify-self:start}}\n'
-APP_JS = 'const $ = s => document.querySelector(s);\nconst $$ = s => [...document.querySelectorAll(s)];\nconst state = { user:null, sponsors:[], settings:{}, packages:{Bronze:125,Silber:150,Gold:300}, benefits:{}, statuses:[], year:new Date().getFullYear(), view:\'dashboard\' };\nconst euro = n => new Intl.NumberFormat(\'de-AT\',{style:\'currency\',currency:\'EUR\'}).format(Number(n||0));\nconst esc = s => String(s??\'\').replace(/[&<>\'"]/g,c=>({\'&\':\'&amp;\',\'<\':\'&lt;\',\'>\':\'&gt;\',"\'":\'&#39;\',\'"\':\'&quot;\'}[c]));\nfunction toast(msg){const el=$(\'#toast\');el.textContent=msg;el.classList.add(\'show\');setTimeout(()=>el.classList.remove(\'show\'),2800)}\nasync function api(url,opts={}){opts.credentials=\'same-origin\';if(opts.body && !(opts.body instanceof FormData))opts.headers={...(opts.headers||{}),\'Content-Type\':\'application/json\'};const r=await fetch(url,opts);let data={};try{data=await r.json()}catch{}if(!r.ok)throw new Error(data.error||`Fehler ${r.status}`);return data}\nfunction showLogin(){ $(\'#loginView\').classList.remove(\'hidden\'); $(\'#appView\').classList.add(\'hidden\'); }\nfunction showApp(){ $(\'#loginView\').classList.add(\'hidden\'); $(\'#appView\').classList.remove(\'hidden\'); $(\'#userName\').textContent=state.user.display_name; }\nfunction setAuthMode(mode){$(\'#loginForm\').classList.toggle(\'hidden\',mode!==\'login\');$(\'#registerForm\').classList.toggle(\'hidden\',mode!==\'register\');$(\'#showLogin\').className=mode===\'login\'?\'primary\':\'secondary\';$(\'#showRegister\').className=mode===\'register\'?\'primary\':\'secondary\'}\nasync function boot(){try{const me=await api(\'/api/me\');if(!me.user)return showLogin();state.user=me.user;showApp();await loadBase()}catch{showLogin()}}\nasync function loadBase(){const [p,s,y]=await Promise.all([api(\'/api/packages\'),api(\'/api/settings\'),api(\'/api/years\')]);state.packages=p.packages;state.benefits=p.benefits;state.statuses=p.statuses;state.settings=s.settings;const ys=new Set([state.year,...y.years]);$(\'#yearSelect\').innerHTML=[...ys].sort((a,b)=>b-a).map(v=>`<option ${v==state.year?\'selected\':\'\'}>${v}</option>`).join(\'\');$(\'#statusFilter\').innerHTML=\'<option value="">Alle Status</option>\'+state.statuses.map(v=>`<option>${esc(v)}</option>`).join(\'\');$(\'#spStatus\').innerHTML=state.statuses.map(v=>`<option>${esc(v)}</option>`).join(\'\');fillSettings();await refresh()}\nasync function refresh(){const [sp,db]=await Promise.all([api(`/api/sponsors?year=${state.year}`),api(`/api/dashboard?year=${state.year}`)]);state.sponsors=sp.sponsors;renderSponsors();renderDashboard(db)}\nfunction renderDashboard(d){$(\'#statSponsors\').textContent=d.sponsors;$(\'#statPledged\').textContent=euro(d.pledged);$(\'#statPaid\').textContent=euro(d.paid);$(\'#statOpen\').textContent=euro(d.open);const total=Math.max(1,d.sponsors);$(\'#statusBars\').innerHTML=state.statuses.map(st=>{const n=d.by_status[st]||0;return `<div class="status-row"><span>${esc(st)}</span><div class="bar"><i style="width:${(n/total)*100}%"></i></div><b>${n}</b></div>`}).join(\'\');const rec=[...state.sponsors].sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at))).slice(0,6);$(\'#recentSponsors\').innerHTML=rec.length?rec.map(s=>`<button class="recent-item" onclick="editSponsor(${s.id})"><span class="company-bubble">${esc(s.company.slice(0,1).toUpperCase())}</span><span><b>${esc(s.company)}</b><small>${esc(s.updated_by||s.contact||\'—\')}</small></span><span class="badge ${s.paid?\'ok\':s.status===\'Nachfassen\'?\'warn\':\'\'}">${s.paid?\'Bezahlt\':esc(s.status)}</span></button>`).join(\'\'):\'<p class="muted">Noch keine Sponsoren eingetragen.</p>\'}\nfunction renderSponsors(){const q=$(\'#searchInput\').value.trim().toLowerCase();const f=$(\'#statusFilter\').value;const rows=state.sponsors.filter(s=>!q||[s.company,s.contact,s.email,s.phone].some(x=>String(x||\'\').toLowerCase().includes(q))).filter(s=>!f||s.status===f);$(\'#sponsorsBody\').innerHTML=rows.length?rows.map(s=>`<tr><td><b>${esc(s.company)}</b><small>${esc(s.contact||\'\')}</small></td><td><span class="badge">${esc(s.package)}</span></td><td>${euro(s.amount)}</td><td>${esc(s.status)}</td><td><span class="badge ${s.paid?\'ok\':\'warn\'}">${s.paid?\'Bezahlt\':\'Offen\'}</span></td><td>${esc(s.invoice_number||\'—\')}</td><td><button class="secondary compact" onclick="editSponsor(${s.id})">Öffnen</button></td></tr>`).join(\'\'):\'<tr><td colspan="7" class="muted">Keine Einträge gefunden.</td></tr>\'}\nfunction setView(v){state.view=v;$$(\'.view\').forEach(x=>x.classList.add(\'hidden\'));$(`#${v}View`).classList.remove(\'hidden\');$$(\'.nav-btn\').forEach(x=>x.classList.toggle(\'active\',x.dataset.view===v));$(\'#pageTitle\').textContent={dashboard:\'Sponsoring im Überblick\',sponsors:\'Sponsoren verwalten\',settings:\'Einstellungen\'}[v];$(\'#pageSub\').textContent=state.settings.event_name||\'Jährliches Feuerwehrfest\'}\nfunction fillSettings(){const s=state.settings;$(\'#setOrganization\').value=s.organization||\'\';$(\'#setEventName\').value=s.event_name||\'\';$(\'#setAddress\').value=s.address||\'\';$(\'#setEmail\').value=s.email||\'\';$(\'#setPhone\').value=s.phone||\'\';$(\'#setIban\').value=s.iban||\'\';$(\'#setBic\').value=s.bic||\'\';$(\'#setBank\').value=s.bank||\'\';$(\'#setPrefix\').value=s.invoice_prefix||\'\';$(\'#setDueDays\').value=s.default_due_days||14;$(\'#setTaxNote\').value=s.tax_note||\'\'}\nfunction openSponsor(s=null){$(\'#sponsorForm\').reset();$(\'#spId\').value=s?.id||\'\';$(\'#dialogTitle\').textContent=s?\'Sponsor bearbeiten\':\'Sponsor hinzufügen\';$(\'#spCompany\').value=s?.company||\'\';$(\'#spContact\').value=s?.contact||\'\';$(\'#spPhone\').value=s?.phone||\'\';$(\'#spEmail\').value=s?.email||\'\';$(\'#spAddress\').value=s?.address||\'\';const pack=s?.package||\'Bronze\';$(\'#spPackage\').value=pack;$(\'#spAmount\').value=s?.amount??state.packages[pack];$(\'#spStatus\').value=s?.status||\'Noch nicht kontaktiert\';$(\'#spPaid\').checked=!!s?.paid;$(\'#paidLabel\').textContent=$(\'#spPaid\').checked?\'Ja\':\'Nein\';$(\'#spPaymentDate\').value=s?.payment_date||\'\';$(\'#spDueDate\').value=s?.due_date||\'\';$(\'#spBenefits\').value=s?.benefits||state.benefits[pack]||\'\';$(\'#spNotes\').value=s?.notes||\'\';$(\'#deleteSponsor\').classList.toggle(\'hidden\',!s);$(\'#documentActions\').classList.toggle(\'hidden\',!s);$(\'#sponsorDialog\').showModal()}\nwindow.editSponsor=id=>openSponsor(state.sponsors.find(x=>x.id===id));\nfunction formSponsor(){return {year:state.year,company:$(\'#spCompany\').value,contact:$(\'#spContact\').value,phone:$(\'#spPhone\').value,email:$(\'#spEmail\').value,address:$(\'#spAddress\').value,package:$(\'#spPackage\').value,amount:Number($(\'#spAmount\').value||0),status:$(\'#spStatus\').value,paid:$(\'#spPaid\').checked,payment_date:$(\'#spPaymentDate\').value,due_date:$(\'#spDueDate\').value,benefits:$(\'#spBenefits\').value,notes:$(\'#spNotes\').value}}\nasync function saveSponsor(ev){ev.preventDefault();const id=$(\'#spId\').value;const payload=formSponsor();try{id?await api(`/api/sponsors/${id}`,{method:\'PUT\',body:JSON.stringify(payload)}):await api(\'/api/sponsors\',{method:\'POST\',body:JSON.stringify(payload)});$(\'#sponsorDialog\').close();await refresh();toast(\'Sponsor gespeichert\')}catch(e){toast(e.message)}}\nasync function ensureInvoice(s){if(s.invoice_number)return s;const d=await api(`/api/sponsors/${s.id}/invoice-number`,{method:\'POST\',body:\'{}\'});await refresh();return state.sponsors.find(x=>x.id===s.id)||{...s,...d}}\nfunction printDoc(s,isReceipt=false){const st=state.settings;if(!st.address||!st.iban){toast(\'Bitte zuerst Adresse und IBAN in den Einstellungen ergänzen.\');return}const w=window.open(\'\',\'_blank\');if(!w){toast(\'Pop-up wurde blockiert.\');return}const dateText=(isReceipt?s.payment_date:s.invoice_date)||new Date().toISOString().slice(0,10);const heading=isReceipt?\'Zahlungsbestätigung\':\'Rechnung\';const number=isReceipt?`Bestätigung zu ${s.invoice_number||\'Sponsoring\'}`:(s.invoice_number||\'\');const tax=st.tax_note?`<p style="margin-top:24px">${esc(st.tax_note).replace(/\\n/g,\'<br>\')}</p>`:\'\';const paidText=isReceipt?`Hiermit bestätigen wir den Zahlungseingang über <b>${euro(s.amount)}</b> für das Sponsoring-Paket <b>${esc(s.package)}</b>.`:`Bitte überweisen Sie <b>${euro(s.amount)}</b> unter Angabe der Rechnungsnummer auf das untenstehende Konto.`;const benefits=s.benefits?`<p><b>Gegenleistungen:</b><br>${esc(s.benefits).replace(/\\n/g,\'<br>\')}</p>`:\'\';w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${heading} ${esc(number)}</title><style>body{font-family:Arial,sans-serif;color:#222;margin:52px;line-height:1.45}.head{display:flex;justify-content:space-between;border-bottom:3px solid #a71d2a;padding-bottom:20px;margin-bottom:34px}.org{font-size:22px;font-weight:700}.muted{color:#666}h1{font-size:30px;margin:30px 0 6px}table{width:100%;border-collapse:collapse;margin:25px 0}td{padding:12px;border-bottom:1px solid #ddd}td:last-child{text-align:right}.total td{font-weight:700;border-top:2px solid #222}.foot{margin-top:50px;font-size:13px;color:#555}</style></head><body><div class="head"><div><div class="org">${esc(st.organization)}</div><div class="muted">${esc(st.event_name)}</div></div><div style="text-align:right">${esc(st.address).replace(/\\n/g,\'<br>\')}<br>${esc(st.email)} ${esc(st.phone)}</div></div><div>${esc(s.company)}<br>${esc(s.contact||\'\')}<br>${esc(s.address||\'\')}</div><h1>${heading}</h1><div class="muted">${esc(number)} · Datum: ${esc(dateText)}</div><p>Vielen Dank für die Unterstützung unseres Feuerwehrfestes.</p><table><tr><td>Sponsoring-Paket ${esc(s.package)}</td><td>${euro(s.amount)}</td></tr><tr class="total"><td>Gesamt</td><td>${euro(s.amount)}</td></tr></table><p>${paidText}</p>${benefits}${!isReceipt&&s.due_date?`<p>Fällig am: <b>${esc(s.due_date)}</b></p>`:\'\'}${tax}<div class="foot"><b>${esc(st.organization)}</b><br>${esc(st.bank)} · IBAN ${esc(st.iban)}${st.bic?\' · BIC \'+esc(st.bic):\'\'}</div><script>window.onload=()=>window.print()<\\/script></body></html>`);w.document.close()}\nasync function invoiceCurrent(){let s=state.sponsors.find(x=>x.id==$(\'#spId\').value);if(!s)return;try{s=await ensureInvoice(s);printDoc(s,false)}catch(e){toast(e.message)}}\nasync function receiptCurrent(){let s=state.sponsors.find(x=>x.id==$(\'#spId\').value);if(!s)return;if(!s.paid){toast(\'Sponsor zuerst als bezahlt markieren und speichern.\');return}try{s=await ensureInvoice(s);printDoc(s,true)}catch(e){toast(e.message)}}\n$(\'#showLogin\').onclick=()=>setAuthMode(\'login\');$(\'#showRegister\').onclick=()=>setAuthMode(\'register\');\n$(\'#loginForm\').addEventListener(\'submit\',async e=>{e.preventDefault();try{const d=await api(\'/api/login\',{method:\'POST\',body:JSON.stringify({email:$(\'#loginEmail\').value,password:$(\'#loginPassword\').value})});state.user=d.user;showApp();await loadBase()}catch(err){toast(err.message)}});\n$(\'#registerForm\').addEventListener(\'submit\',async e=>{e.preventDefault();try{const d=await api(\'/api/register\',{method:\'POST\',body:JSON.stringify({display_name:$(\'#regName\').value,email:$(\'#regEmail\').value,password:$(\'#regPassword\').value})});state.user=d.user;showApp();await loadBase()}catch(err){toast(err.message)}});\n$(\'#logoutBtn\').onclick=async()=>{await api(\'/api/logout\',{method:\'POST\',body:\'{}\'});state.user=null;showLogin()};\n$$(\'.nav-btn\').forEach(b=>b.addEventListener(\'click\',()=>setView(b.dataset.view)));$(\'#goSponsors\').onclick=()=>setView(\'sponsors\');$(\'#addSponsorTop\').onclick=()=>openSponsor();$(\'#addSponsorBtn\').onclick=()=>openSponsor();$(\'#closeDialog\').onclick=()=>$(\'#sponsorDialog\').close();$(\'#closeDialog2\').onclick=()=>$(\'#sponsorDialog\').close();$(\'#sponsorForm\').addEventListener(\'submit\',saveSponsor);\n$(\'#spPackage\').addEventListener(\'change\',()=>{const p=$(\'#spPackage\').value;$(\'#spAmount\').value=state.packages[p];$(\'#spBenefits\').value=state.benefits[p]||\'\'});\n$(\'#spPaid\').addEventListener(\'change\',()=>{$(\'#paidLabel\').textContent=$(\'#spPaid\').checked?\'Ja\':\'Nein\';if($(\'#spPaid\').checked&&!$(\'#spPaymentDate\').value)$(\'#spPaymentDate\').value=new Date().toISOString().slice(0,10)});\n$(\'#searchInput\').addEventListener(\'input\',renderSponsors);$(\'#statusFilter\').addEventListener(\'change\',renderSponsors);$(\'#yearSelect\').addEventListener(\'change\',async()=>{state.year=Number($(\'#yearSelect\').value);await refresh()});$(\'#exportBtn\').onclick=()=>location.href=`/api/export.csv?year=${state.year}`;\n$(\'#deleteSponsor\').onclick=async()=>{const id=$(\'#spId\').value;if(!id||!confirm(\'Sponsor wirklich löschen?\'))return;try{await api(`/api/sponsors/${id}`,{method:\'DELETE\'});$(\'#sponsorDialog\').close();await refresh();toast(\'Sponsor gelöscht\')}catch(e){toast(e.message)}};\n$(\'#printInvoice\').onclick=invoiceCurrent;$(\'#printReceipt\').onclick=receiptCurrent;\n$(\'#rolloverBtn\').onclick=async()=>{const to=Number(prompt(`Sponsoren von ${state.year} in welches Jahr übernehmen?`,state.year+1));if(!to)return;try{const d=await api(\'/api/rollover\',{method:\'POST\',body:JSON.stringify({from_year:state.year,to_year:to})});toast(`${d.count} Sponsoren nach ${to} übernommen`);await loadBase()}catch(e){toast(e.message)}};\n$(\'#settingsForm\').addEventListener(\'submit\',async e=>{e.preventDefault();const settings={organization:$(\'#setOrganization\').value,event_name:$(\'#setEventName\').value,address:$(\'#setAddress\').value,email:$(\'#setEmail\').value,phone:$(\'#setPhone\').value,iban:$(\'#setIban\').value,bic:$(\'#setBic\').value,bank:$(\'#setBank\').value,invoice_prefix:$(\'#setPrefix\').value,default_due_days:Number($(\'#setDueDays\').value||14),tax_note:$(\'#setTaxNote\').value};try{await api(\'/api/settings\',{method:\'PUT\',body:JSON.stringify({settings})});state.settings=settings;setView(state.view);toast(\'Einstellungen gespeichert\')}catch(e){toast(e.message)}});\n$(\'#passwordForm\').addEventListener(\'submit\',async e=>{e.preventDefault();try{await api(\'/api/change-password\',{method:\'POST\',body:JSON.stringify({current_password:$(\'#pwCurrent\').value,new_password:$(\'#pwNew\').value})});e.target.reset();toast(\'Passwort geändert\')}catch(err){toast(err.message)}});\nboot();\n'
+def money(value):
+    try:
+        result = Decimal(str(value))
+        if not result.is_finite() or result < 0 or result > Decimal("99999999.99"):
+            raise ValueError
+        return result.quantize(Decimal("0.01"))
+    except (ValueError, InvalidOperation, TypeError):
+        raise ValueError("Bitte einen gültigen, nicht negativen Betrag eingeben.")
+
+
+def benefit_checklist(data, benefits):
+    allowed = set(line.strip() for line in benefits.splitlines() if line.strip())
+    items = data.get("completed_benefits", [])
+    if not isinstance(items, list):
+        raise ValueError("Ungültige Werbeleistungen.")
+    return json.dumps(sorted({item for item in items if isinstance(item, str) and item in allowed}), ensure_ascii=False)
+
+
+def donation_dict(row):
+    d = dict(row)
+    for key in ("amount", "received_amount"):
+        d[key] = float(d[key])
+    for key in ("received","thanked","cancelled"):
+        d[key]=bool(d[key])
+    for key in ("donation_date", "updated_at"):
+        if d.get(key):
+            d[key] = str(d[key])
+    return d
+
+
+def donation_payload(data):
+    kind = str(data.get("kind", "Geldspende"))
+    if kind not in ("Geldspende", "Sachspende"):
+        raise ValueError("Ungültige Spendenart.")
+    year = int(data.get("year", date.today().year))
+    if not 2000 <= year <= 2100:
+        raise ValueError("Ungültiges Spendenjahr.")
+    amount = money(data.get("amount", 0))
+    received = money(data.get("received_amount", 0)) if kind == "Geldspende" else Decimal(0)
+    description = str(data.get("description", "")).strip()
+    if kind == "Sachspende" and not description:
+        raise ValueError("Bitte die Sachspende beschreiben.")
+    if kind == "Geldspende" and not (amount > 0 or received > 0):
+        raise ValueError("Bitte die Zusage oder den Zahlungseingang eingeben.")
+    complete = (received > 0 and received >= amount) if kind == "Geldspende" else bool(data.get("received"))
+    cancelled = bool(data.get("cancelled"))
+    if cancelled and (received > 0 or complete):
+        raise ValueError("Erhaltene Spenden können nicht storniert werden. Bitte korrigieren Sie zuerst den Eingang.")
+    raw_date = data.get("donation_date")
+    try:
+        received_date = date.fromisoformat(raw_date) if raw_date else (date.today() if received > 0 or complete else None)
+    except (ValueError, TypeError):
+        raise ValueError("Ungültiges Datum.")
+    return (
+        year, str(data.get("donor", "")).strip(), str(data.get("contact", "")),
+        str(data.get("address", "")), kind, str(data.get("purpose", "")), amount, received, complete,
+        received_date, str(data.get("method", "")) if kind == "Geldspende" else "",
+        description, bool(data.get("thanked")), cancelled, str(data.get("notes", "")), request.user["display_name"],
+    )
+
+
+@app.get("/api/donations")
+@require_user
+def api_donations():
+    year = request.args.get("year", date.today().year, type=int)
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM donations WHERE year=? ORDER BY updated_at DESC,id DESC", (year,))
+            return jsonify(donations=[donation_dict(row) for row in cur.fetchall()])
+
+
+@app.post("/api/donations")
+@require_user
+def api_donation_create():
+    try:
+        values = donation_payload(request.get_json(silent=True) or {})
+    except (ValueError, TypeError) as exc:
+        return jsonify(error=str(exc)), 400
+    with db_connect() as conn:
+        ensure_fest_year(conn, values[0])
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO donations (year,donor,contact,address,kind,purpose,amount,received_amount,received,donation_date,method,description,thanked,cancelled,notes,updated_by)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
+            did = cur.lastrowid
+    return jsonify(ok=True,id=did), 201
+
+
+@app.put("/api/donations/<int:donation_id>")
+@require_user
+def api_donation_update(donation_id):
+    try:
+        values = donation_payload(request.get_json(silent=True) or {})
+    except (ValueError, TypeError) as exc:
+        return jsonify(error=str(exc)), 400
+    with db_connect() as conn:
+        ensure_fest_year(conn, values[0])
+        with conn.cursor() as cur:
+            cur.execute("""UPDATE donations SET year=?,donor=?,contact=?,address=?,kind=?,purpose=?,amount=?,received_amount=?,received=?,donation_date=?,method=?,description=?,thanked=?,cancelled=?,notes=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?""", values+(donation_id,))
+            if cur.rowcount != 1:
+                return jsonify(error="Spende nicht gefunden"), 404
+    return jsonify(ok=True)
+
+
+def csv_text(value):
+    # Protect spreadsheet applications from formula injection in free-form text.
+    s = str(value if value is not None else "")
+    return "'" + s if s.lstrip().startswith(("=", "+", "-", "@")) or s.startswith(("\t", "\r", "\n")) else s
+
+
+@app.get("/api/donations.csv")
+@require_user
+def api_donation_export():
+    year = request.args.get("year", date.today().year, type=int)
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM donations WHERE year=? ORDER BY id", (year,))
+            rows = cur.fetchall()
+    out = io.StringIO()
+    writer = csv.writer(out, delimiter=";")
+    writer.writerow(["ID","Spender","Kontakt","Adresse","Art","Zweck","Zusage/Schätzwert EUR","Geldeingang EUR","Vollständig erhalten","Datum","Zahlungsart","Beschreibung","Bedankt","Storniert","Notizen","Bearbeitet von"])
+    for r in rows:
+        writer.writerow([r["id"],csv_text(r["donor"] or "Anonym"),csv_text(r["contact"]),csv_text(r["address"]),r["kind"],csv_text(r["purpose"]),str(r["amount"]).replace(".",","),str(r["received_amount"]).replace(".",","),"Ja" if r["received"] else "Nein",r["donation_date"] or "",csv_text(r["method"]),csv_text(r["description"]),"Ja" if r["thanked"] else "Nein","Ja" if r["cancelled"] else "Nein",csv_text(r["notes"]),csv_text(r["updated_by"])])
+    return Response("\ufeff"+out.getvalue(),mimetype="text/csv",headers={"Content-Disposition":f'attachment; filename="spenden-{year}.csv"'})
+
+
+INDEX_HTML = '<!doctype html>\n<html lang="de">\n<head>\n  <meta charset="utf-8" />\n  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />\n  <meta name="theme-color" content="#a71d2a" />\n  <meta name="apple-mobile-web-app-capable" content="yes" />\n  <meta name="apple-mobile-web-app-status-bar-style" content="default" />\n  <meta name="apple-mobile-web-app-title" content="FF Sponsoring" />\n  <title>FF Niederndorf · Sponsoring</title>\n  <link rel="manifest" href="/manifest.json" />\n  <link rel="stylesheet" href="/styles.css?v=2.3.8" />\n</head>\n<body>\n<div id="toast" class="toast"></div>\n<section id="loginView" class="login-shell">\n  <div class="login-card card">\n    <div class="brand-mark">FF</div>\n    <p class="eyebrow">Feuerwehr Niederndorf</p>\n    <h1>Sponsoring & Spenden</h1>\n    <p class="muted intro">Sponsoren, Spenden, Zahlungen und Jahresabrechnungen an einem Ort.</p>\n    <div class="login-tabs"><button id="showLogin" class="primary">Anmelden</button><button id="showRegister" class="secondary">Konto anlegen</button></div>\n    <form id="loginForm">\n      <label>E-Mail<input id="loginEmail" type="email" autocomplete="email" required /></label>\n      <label>Passwort<input id="loginPassword" type="password" autocomplete="current-password" required /></label>\n      <button class="primary full" type="submit">Anmelden</button>\n    </form>\n    <form id="registerForm" class="hidden">\n      <label>Name<input id="regName" required /></label>\n      <label>E-Mail<input id="regEmail" type="email" required /></label>\n      <label>Passwort<input id="regPassword" type="password" minlength="12" required /></label>\n      <label>Einrichtungscode<input id="regCode" type="password" required /></label><p class="hint">Nur mit dem Einrichtungscode verfügbar. Mindestens 12 Zeichen für dein Passwort.</p>\n      <button class="primary full" type="submit">Konto anlegen</button>\n    </form>\n  </div>\n</section>\n\n<div id="appView" class="app hidden">\n  <aside class="sidebar">\n    <div class="sidebar-brand"><span class="brand-mark small">FF</span><div><b>Niederndorf</b><small>Sponsoring &amp; Spenden</small></div></div>\n    <nav>\n      <button data-view="dashboard" class="nav-btn active">Übersicht</button>\n      <button data-view="sponsors" class="nav-btn">Sponsoren</button>\n      <button data-view="donations" class="nav-btn">Spenden</button><button data-view="tasks" class="nav-btn">Aufgaben</button><button data-view="festival" class="nav-btn">Fest &amp; Sponsoring</button><button data-view="settings" class="nav-btn">Einstellungen</button>\n    </nav>\n    <div class="sidebar-bottom"><small id="userName"></small><button id="logoutBtn" class="ghost">Abmelden</button></div>\n  </aside>\n\n  <main class="main">\n    <header class="topbar">\n      <div><p id="pageSub" class="eyebrow">Jährliches Feuerwehrfest</p><h1 id="pageTitle">Sponsoring im Überblick</h1></div>\n      <div class="top-actions"><select id="yearSelect"></select><button id="newYear" class="secondary" title="Jahr auswählen">+ Jahr</button><button id="addSponsorTop" class="primary">+ Sponsor</button><button id="addDonationTop" class="secondary">+ Spende</button></div>\n    </header>\n\n    <div class="mobile-nav">\n      <button data-view="dashboard" class="nav-btn active">Übersicht</button>\n      <button data-view="sponsors" class="nav-btn">Sponsoren</button>\n      <button data-view="donations" class="nav-btn">Spenden</button><button data-view="tasks" class="nav-btn">Aufgaben</button><button data-view="festival" class="nav-btn">Fest &amp; Sponsoring</button><button data-view="settings" class="nav-btn">Einstellungen</button>\n    </div>\n\n    <section id="dashboardView" class="view">\n      <div class="finance-hero card">\n        <div><span>Gesamte Geldeingänge</span><strong id="statTotal">€ 0</strong><small>Sponsoring und Geldspenden · nach zugeordnetem Bezugsjahr</small></div>\n        <div class="hero-breakdown"><div><span>Sponsoring</span><b id="heroSponsoring">€ 0</b></div><div><span>Geldspenden</span><b id="heroDonations">€ 0</b></div><div><span>Offene Zusagen</span><b id="heroOpen">€ 0</b></div></div>\n      </div>\n      <div class="stats">\n        <article class="stat card"><span>Sponsoren</span><strong id="statSponsors">0</strong><small>im aktuellen Jahr</small></article>\n        <article class="stat card"><span>Zugesagt</span><strong id="statPledged">€ 0</strong><small>bestätigte Sponsorings</small></article>\n        <article class="stat card"><span>Sponsoring eingegangen</span><strong id="statPaid">€ 0</strong><small>bereits eingegangen</small></article>\n        <article class="stat card"><span>Sponsoring offen</span><strong id="statOpen">€ 0</strong><small>noch ausständig</small></article>\n      </div>\n      <div class="annual-actions"><button id="printAnnual" class="secondary compact">Jahresübersicht drucken</button></div><div class="stats donation-stats">\n        <article class="stat card"><span>Geldspenden erhalten</span><strong id="statDonations">€ 0</strong><small id="statDonors">0 Spenden</small></article>\n        <article class="stat card"><span>Geldspenden offen</span><strong id="statDonationOpen">€ 0</strong><small>offene Zusagen</small></article>\n        <article class="stat card"><span>Sachspenden erhalten</span><strong id="statInKind">0</strong><small id="statInKindValue">geschätzter Wert</small></article>\n        <article class="stat card"><span>Werbeleistungen offen</span><strong id="statBenefits">0</strong><small>bei zugesagten Sponsorings</small></article>\n      </div>\n      <div class="grid2">\n        <article class="card pad"><div class="section-head"><div><p class="eyebrow">Fortschritt</p><h2>Status</h2></div></div><div id="statusBars"></div></article>\n        <article class="card pad"><div class="section-head"><div><p class="eyebrow">Pakete</p><h2>Sponsoring-Pakete</h2></div></div>\n          <div id="dashboardPackages" class="packages"></div>\n        </article>\n      </div>\n      <article class="card pad"><div class="section-head"><div><p class="eyebrow">Zuletzt bearbeitet</p><h2>Aktuelle Sponsoren</h2></div><button id="goSponsors" class="link-btn">Alle</button></div><div id="recentSponsors" class="recent"></div></article>\n    </section>\n\n    <section id="sponsorsView" class="view hidden">\n      <div class="toolbar card sponsor-toolbar">\n        <input id="searchInput" type="search" aria-label="Sponsoren suchen" placeholder="Firma oder Ansprechpartner suchen…" />\n        <select id="statusFilter" aria-label="Status filtern"><option value="">Alle Status</option></select>\n        <details id="sponsorTools" class="sponsor-tools">\n          <summary aria-label="Weitere Sponsorenaktionen" title="Weitere Aktionen"><span aria-hidden="true">⋯</span></summary>\n          <div class="sponsor-tools-panel">\n            <button type="button" id="exportBtn">CSV exportieren</button>\n            <button type="button" id="rolloverBtn">Jahr übernehmen</button>\n          </div>\n        </details>\n      </div>\n      <div id="sponsorsBody" class="card sponsor-list" aria-label="Sponsorenliste"></div>\n    </section>\n\n    <section id="donationsView" class="view hidden">\n  <div class="toolbar card">\n    <input id="donSearch" placeholder="Spender, Zweck oder Beschreibung suchen…" />\n    <select id="donFilter"><option value="">Alle Spenden</option><option value="Geldspende">Geldspenden</option><option value="Sachspende">Sachspenden</option><option value="open">Offene Zusagen</option><option value="thanks">Dank offen</option><option value="cancelled">Storniert</option></select>\n    <button id="donExport" class="secondary">CSV</button><button id="addDonation" class="primary">+ Spende</button>\n  </div>\n  <div class="card table-wrap"><table class="donation-table"><thead><tr><th>Spender / Zweck</th><th>Art</th><th>Zusage / Wert</th><th>Eingang</th><th>Dank</th><th></th></tr></thead><tbody id="donationBody"></tbody></table></div>\n</section>\n<section id="tasksView" class="view hidden">\n  <article class="card pad work-card">\n    <div class="section-head"><div><h2>Druckdaten &amp; Werbeleistungen</h2><p class="muted hint">Leistung auswählen und die enthaltenen Sponsoren direkt abhaken.</p></div></div>\n    <div class="work-controls">\n      <label>Werbeleistung<select id="workBenefit"><option value="">Leistung auswählen …</option></select></label>\n      <label class="work-check"><input id="workOnlyConfirmed" type="checkbox" /> Nur zugesagte Sponsoren</label>\n      <label class="work-check"><input id="workOnlyOpen" type="checkbox" /> Nur offene Leistungen</label>\n    </div>\n    <div id="workProgress" class="work-progress hidden"><div><b id="workCount"></b><span id="workMissingLogos"></span></div><div class="work-track"><i id="workBar"></i></div></div>\n    <div id="workRows" class="work-rows" aria-live="polite"></div>\n  </article>\n  <div class="grid2"><article class="card pad"><div class="section-head"><h2>Offene Sponsoringzahlungen</h2></div><div id="paymentTasks" class="recent"></div></article><article class="card pad"><div class="section-head"><h2>Offene Werbeleistungen</h2></div><div id="benefitTasks" class="recent"></div></article></div>\n  <div class="grid2"><article class="card pad"><div class="section-head"><h2>Offene Spendenzusagen</h2></div><div id="donationTasks" class="recent"></div></article><article class="card pad"><div class="section-head"><h2>Dank noch offen</h2></div><div id="thanksTasks" class="recent"></div></article></div>\n</section>\n\n    <section id="festivalView" class="view hidden">\n      <form id="festivalForm" class="festival-form">\n        <article class="card pad festival-intro">\n          <div class="section-head"><div><h2 id="festivalYear">Festdaten</h2><p class="muted hint" id="festivalSaved">Einstellungen gelten nur für das ausgewählte Jahr.</p></div></div>\n          <div class="form-grid">\n            <label class="span2">Veranstaltungsname<input id="festName" required maxlength="160" placeholder="Feuerwehrfest" /></label>\n            <label>Festbeginn (Datum)<input id="festStart" type="date" /></label>\n            <label>Festende (Datum)<input id="festEnd" type="date" /></label>\n            <label>Beginn (Uhrzeit)<input id="festStartTime" type="time" /></label>\n            <label>Ende (Uhrzeit)<input id="festEndTime" type="time" /></label>\n            <label class="span2">Veranstaltungsort<input id="festVenue" maxlength="500" /></label>\n            <label class="span2">Organisation / Ansprechpartner<input id="festContact" maxlength="500" placeholder="Name, Telefon oder E-Mail" /></label>\n            <label class="span2">Festdetails / Programm<textarea id="festNotes" rows="4" maxlength="8000"></textarea></label>\n          </div>\n        </article>\n        <article class="card pad">\n          <h2>Sponsoring</h2>\n          <div class="form-grid">\n            <label>Frist für Sponsoring-Zusagen<input type="date" id="festDeadline" /></label>\n            <label>Standard-Zahlungsfrist (Datum)<input type="date" id="festPayment" /></label>\n            <label class="span2">Informationen und Vereinbarungen<textarea id="festSponsorNotes" rows="3" maxlength="8000"></textarea></label>\n          </div>\n          <div class="festival-copy">\n            <label>Pakete und Werbeleistungen aus einem anderen Jahr übernehmen<select id="festCopyYear" aria-label="Vorlagenjahr"></select></label>\n            <button type="button" class="secondary" id="festCopy">Vorlage laden</button>\n          </div>\n          <p class="muted hint">Nur Vorlage für Preise und Leistungen, keine Sponsorendaten oder Festtermine.</p>\n        </article>\n        <article class="card pad">\n          <h2>Werbeleistungen</h2>\n          <p class="muted hint">Alle Leistungen, die in diesem Jahr angeboten werden. Änderungen wirken sich nur auf neue Vereinbarungen aus.</p>\n          <div id="festCatalog" class="festival-catalog"></div>\n          <div class="festival-add"><input id="festNewBenefit" maxlength="180" aria-label="Neue Werbeleistung" placeholder="z. B. Logo auf Festplakat" /><button type="button" id="festAddBenefit" class="secondary">+ Hinzufügen</button></div>\n        </article>\n        <article class="card pad">\n          <h2>Sponsoring-Pakete</h2>\n          <p class="muted hint">Preis und gewünschte Standardleistungen für jedes Paket festlegen.</p>\n          <div id="festPackages" class="festival-packages"></div>\n        </article>\n        <div class="festival-save card pad">\n          <p class="muted hint">Bestehende Sponsorvereinbarungen bleiben beim Speichern unverändert.</p>\n          <button type="submit" class="primary" id="saveFestival">Jahreseinstellungen speichern</button>\n        </div>\n      </form>\n    </section>\n\n    <section id="settingsView" class="view hidden">\n      <article class="card pad update-card" id="updateCard">\n          <div class="section-head"><div><h2>System &amp; Updates</h2><p class="muted" id="updateStatus">Versionsstand wird geladen …</p></div><button id="checkUpdate" class="secondary compact">Updates suchen</button></div>\n          <div class="update-versions"><div><small>Installiert</small><strong id="installedVersion">—</strong></div><div><small>Verfügbar auf GitHub</small><strong id="remoteVersion">—</strong></div></div>\n          <div id="updateAdmin" class="hidden"><button id="installUpdate" type="button" class="primary hidden">Update installieren</button><p id="updateJob" role="status" class="muted"></p><details id="manualUpdate"><summary>Einmalige Einrichtung / manuelle Installation über Termius</summary><p class="hint">Nur FFNDf wird aktualisiert. Die Datenbank wird vorher gesichert.</p><div class="update-copy"><textarea id="installCommand" readonly rows="3" aria-label="Installationsbefehl"></textarea><button id="copyUpdate" class="primary">Befehl kopieren</button></div></details></div>\n          <h3>Versionshistorie</h3><div id="updateHistory"></div>\n        </article>\n      <details id="mailSettingsCard" class="card pad invoice-layout-card hidden">\n  <summary><b>E-Mail-Versand</b><span>SMTP und Signatur</span></summary>\n  <form id="mailSettingsForm" class="form-grid">\n    <p class="span2 muted hint">Einmalig die SMTP-Daten des Feuerwehr-Postfachs hinterlegen. Das Passwort bleibt lokal auf dem Raspberry Pi.</p>\n    <label class="span2">SMTP-Server<input id="smtpHost" placeholder="smtp.example.at" maxlength="253"></label>\n    <label>Port<input id="smtpPort" type="number" value="587" min="1" max="65535"></label>\n    <label>Verschlüsselung<select id="smtpSecurity"><option value="starttls">STARTTLS</option><option value="ssl">SSL/TLS</option></select></label>\n    <label class="span2">Benutzername<input id="smtpUsername" autocomplete="off"></label>\n    <label class="span2">SMTP-Passwort / App-Passwort<input id="smtpPassword" type="password" autocomplete="new-password" placeholder="Leer lassen, um gespeichertes Passwort zu behalten"></label>\n    <label class="span2 checkbox-line"><input type="checkbox" id="smtpClear">Gespeichertes Passwort entfernen</label>\n    <label class="span2">Absender-E-Mail<input id="smtpSender" type="email"></label>\n    <label class="span2">Absendername<input id="smtpSenderName"></label>\n    <label class="span2">E-Mail-Signatur<textarea id="smtpSignature" rows="5" placeholder="Leer = Bearbeiter und Feuerwehr-Kontaktdaten"></textarea></label>\n    <p id="smtpStatus" class="span2 muted" role="status"></p>\n    <button type="submit" class="primary span2" id="smtpSave">E-Mail-Einstellungen speichern</button>\n  </form>\n</details>\n<details id="invoiceLayoutCard" class="card pad invoice-layout-card hidden">\n        <summary><b>Rechnungsvorlage</b><span>Briefkopf, Kommandant &amp; Bankdaten</span></summary>\n        <form id="invoiceLayoutForm">\n          <div class="layout-import">\n            <label>Rechnungsvorlage importieren<input id="invoiceImport" type="file" accept=".json,.pdf,application/json,application/pdf" /></label>\n            <p class="muted hint">Die vorbereitete A4-PDF oder JSON-Datei befüllt die Einstellungen. Angaben prüfen und anschließend speichern.</p>\n          </div>\n          <div id="invoicePdfInfo" class="hidden">\n            <p class="muted hint"><b>PDF-Briefvorlage aktiv.</b> Logo, Kommandantenbereich, Unterschrift und Fußzeile stammen fest aus der PDF. Bei langen Rechnungen wird das flexible Layout mit denselben Bildern verwendet.</p>\n            <button type="button" class="secondary compact" id="invPdfRemove">PDF-Vorlage entfernen</button>\n          </div>\n          <div class="form-grid">\n            <label class="span2">Name der Feuerwehr<input id="invOrg" required maxlength="1000" /></label>\n            <label class="span2">Adresse der Feuerwehr<textarea id="invAddress" rows="2" maxlength="1000"></textarea></label>\n            <label>Telefon Feuerwehr<input id="invPhone" maxlength="1000" /></label><label>E-Mail Feuerwehr<input id="invEmail" type="email" maxlength="1000" /></label>\n            <label>Ort der Rechnung<input id="invPlace" maxlength="500" /></label><label>Website<input id="invWebsite" maxlength="500" /></label>\n            <label>Funktion im Briefkopf<input id="invTitle" maxlength="500" /></label><label>Kommandant / Name<input id="invCommander" maxlength="500" /></label>\n            <label>Telefon Kommandant<input id="invCommanderPhone" maxlength="500" /></label><label>E-Mail Kommandant<input id="invCommanderEmail" type="email" maxlength="500" /></label>\n            <label class="span2">Bearbeiter<input id="invEditor" maxlength="500" /></label>\n            <label class="span2">Kontoinhaber (optional)<input id="invHolder" maxlength="500" /></label>\n            <label>IBAN<input id="invIban" maxlength="1000" /></label><label>BIC<input id="invBic" maxlength="1000" /></label>\n            <label class="span2">Verwendungszweck<input id="invReference" maxlength="500" /><small class="muted">Jahreszahl: {year} · Rechnungsnummer: {invoice}</small></label>\n          </div>\n          <div class="invoice-artwork">\n            <div class="invoice-art-item"><b>Logo im Briefkopf</b><img id="invLogoPreview" class="invoice-art-preview hidden" alt="Logo-Vorschau" /><label>Logo auswählen (JPG/PNG)<input id="invLogoFile" type="file" accept=".jpg,.jpeg,.png" /></label><button type="button" class="secondary compact" id="invLogoRemove">Logo entfernen</button></div>\n            <div class="invoice-art-item"><b>Unterschrift des Kommandanten</b><img id="invSignaturePreview" class="invoice-art-preview hidden" alt="Unterschriftsvorschau" /><label>Freigegebene Unterschriftsgrafik (JPG/PNG)<input id="invSignatureFile" type="file" accept=".jpg,.jpeg,.png" /></label><button type="button" class="secondary compact" id="invSignatureRemove">Unterschrift entfernen</button><label class="work-check"><input id="invUseSignature" type="checkbox" /> Auf Rechnungen automatisch einfügen</label></div>\n          </div>\n          <p class="muted hint">Bilder je max. 300 KB. Logo und Unterschrift werden nur auf deinem Raspberry Pi gespeichert. Absender- und Bankdaten werden auch in die Organisationseinstellungen übernommen.</p>\n          <button type="submit" class="primary" id="invSave">Rechnungsvorlage speichern</button>\n        </form>\n      </details>\n      <div class="settings-grid">\n        <form id="settingsForm" class="card pad">\n          <p class="eyebrow">Organisation & Rechnungen</p><h2>Feuerwehr Niederndorf</h2>\n          <div class="row2"><label>Organisation<input id="setOrganization" /></label><label>Standard-Festname<input id="setEventName" /></label></div>\n          <label>Adresse<textarea id="setAddress"></textarea></label>\n          <div class="row2"><label>E-Mail<input id="setEmail" type="email" /></label><label>Telefon<input id="setPhone" /></label></div>\n          <div class="row2"><label>IBAN<input id="setIban" /></label><label>BIC<input id="setBic" /></label></div>\n          <div class="row2"><label>Bank<input id="setBank" /></label><label>Rechnungs-Präfix<input id="setPrefix" /></label></div>\n          <label>Zahlungsziel (Tage)<input id="setDueDays" type="number" min="0" /></label>\n          <label>Rechnungshinweis (Umsatzsteuer)<textarea id="setTaxNote"></textarea></label>\n          <label class="work-check"><input id="setShowInvoiceNumber" type="checkbox" /> Rechnungsnummer auf der Rechnung anzeigen</label>\n          <p class="muted hint">Interne Nummern bleiben gespeichert. Die Anzeige nur ausblenden, wenn dies für eure Rechnungen zulässig ist.</p>\n          <button class="primary" type="submit">Einstellungen speichern</button>\n        </form>\n        <form id="passwordForm" class="card pad compact-form">\n          <p class="eyebrow">Sicherheit</p><h2>Passwort ändern</h2>\n          <label>Aktuelles Passwort<input id="pwCurrent" type="password" /></label>\n          <label>Neues Passwort<input id="pwNew" type="password" minlength="12" /></label>\n          <button class="secondary" type="submit">Passwort ändern</button>\n        </form>\n      </div>\n      <button id="mobileLogout" class="secondary mobile-logout-settings" type="button">Abmelden</button>\n    </section>\n  </main>\n</div>\n\n<dialog id="sponsorDialog">\n  <form id="sponsorForm" class="dialog-card">\n    <div class="dialog-head"><div><h2 id="dialogTitle">Sponsor hinzufügen</h2><p class="muted">Kontaktdaten, Paket und Zahlungsstatus</p></div><button type="button" id="closeDialog" class="icon-btn">×</button></div>\n    <input type="hidden" id="spId" />\n    <div class="form-grid">\n      <label class="span2">Firma *<input id="spCompany" required /></label>\n      <label>Ansprechpartner<input id="spContact" /></label><label>Telefon<input id="spPhone" /></label>\n      <label>E-Mail<input id="spEmail" type="email" /></label><label>Adresszusatz (optional)<input id="spAddressAddition" maxlength="250" placeholder="z. B. Abteilung, c/o" /></label><label class="span2">Adresse<input id="spAddress" /></label>\n      <label>Ansprache<select id="spSalutationMode"><option value="sie">Per Sie</option><option value="du">Per Du</option></select></label><label class="span2">Persönliche Rechnungsanrede (optional)<input id="spInvoiceSalutation" maxlength="250" placeholder="z. B. Liebe Maria," /></label>\n      <div class="span2 logo-editor">\n        <b>Sponsorlogo</b>\n        <label class="work-check"><input id="spLogoReceived" type="checkbox" /> Logo vorhanden</label>\n        <div id="spLogoStored" class="logo-stored hidden"><a id="spLogoDownload" class="logo-download" download></a><button type="button" class="secondary compact" id="spLogoRemove">Entfernen</button></div>\n        <label class="logo-file-label">Logodatei hochladen<input id="spLogoFile" type="file" accept=".png,.jpg,.jpeg,.webp,.pdf,.svg,.eps,.ai" /></label>\n        <div id="spLogoPending" class="logo-stored hidden"><span id="spLogoPendingName" class="muted"></span><button type="button" class="secondary compact" id="spLogoClear">Auswahl löschen</button></div>\n        <p id="spLogoInfo" class="muted hint">PNG, JPG, WebP, PDF, SVG, EPS oder AI · maximal 10 MB. Speichern übernimmt die Datei.</p>\n      </div>\n      <label>Paket<select id="spPackage"><option>Bronze</option><option>Silber</option><option>Gold</option></select></label><label>Betrag (€)<input id="spAmount" type="number" step="0.01" min="0" /></label>\n      <label>Status<select id="spStatus"></select></label><label class="checkbox-line"><input id="spPaid" type="checkbox" /> <span id="paidLabel">Offen</span></label>\n      <label>Bereits erhalten (€)<input id="spReceived" type="number" step="0.01" min="0" required /></label><label>Datum letzter Zahlungseingang<input id="spPaymentDate" type="date" /><small class="muted hint payment-date-hint">Datum der zuletzt erhaltenen Zahlung. Bei Teilzahlungen bitte aktualisieren; ohne Datum wird bei Geldeingang heute eingetragen.</small></label><label>Fällig am<input id="spDueDate" type="date" /></label>\n      <div class="span2"><div class="section-head sponsor-choice-heading"><div><b>Vereinbarte Gegenleistungen</b><p class="muted hint">Paketleistungen sind vorausgewählt und können angepasst werden.</p></div></div>\n        <input type="hidden" id="spBenefits" />\n        <div id="spBenefitChoices" class="checklist sponsor-choice-list"></div>\n        <button type="button" id="spAddBenefit" class="secondary">+ Zusätzliche Leistung</button>\n      </div>\n      <div class="span2"><b>Erledigte Werbeleistungen</b><p class="muted hint">Hier nur bereits umgesetzte Leistungen abhaken.</p><div id="benefitChecks" class="checklist"></div></div><label class="span2">Notizen<textarea id="spNotes" rows="4"></textarea></label>\n    </div>\n    <div id="documentActions" class="document-actions hidden"><button type="button" id="printInvoice" class="secondary">Rechnung</button><button type="button" id="printReceipt" class="secondary">Zahlungsbestätigung</button></div>\n    <div class="dialog-actions"><button type="button" id="deleteSponsor" class="danger hidden">Löschen</button><span class="spacer"></span><button type="button" id="closeDialog2" class="secondary">Abbrechen</button><button type="submit" class="primary">Speichern</button></div>\n  </form>\n</dialog>\n\n<dialog id="extraBenefitDialog" aria-labelledby="extraBenefitTitle">\n  <form id="extraBenefitForm" class="dialog-card">\n    <div class="dialog-head"><h2 id="extraBenefitTitle">Zusätzliche Leistung</h2><button type="button" id="closeExtraBenefit" class="icon-btn" aria-label="Schließen">×</button></div>\n    <label>Leistung<input id="spExtraBenefit" maxlength="180" required autofocus placeholder="z. B. Banner beim Fest" /></label>\n    <div class="dialog-actions"><button type="button" id="cancelExtraBenefit" class="secondary">Abbrechen</button><button type="submit" class="primary">Speichern</button></div>\n  </form>\n</dialog>\n\n<dialog id="invoicePreviewDialog" aria-labelledby="invoicePreviewTitle">\n  <div class="invoice-preview-toolbar">\n    <div class="invoice-preview-heading"><h2 id="invoicePreviewTitle">Rechnung</h2><p id="invoicePreviewCompany" class="muted"></p></div>\n    <a id="invoicePdfDownload" class="secondary hidden" download>PDF speichern</a>\n    <button type="button" id="invoiceMailOpen" class="secondary hidden">E-Mail</button>\n    <button type="button" id="invoicePrintPreview" class="secondary hidden">Drucken</button>\n    <button type="button" id="closeInvoicePreview" class="icon-btn invoice-close" aria-label="Rechnung schließen" title="Rechnung schließen">×</button>\n  </div>\n  <div id="invoiceZoomToolbar" class="invoice-zoom-toolbar hidden" aria-label="Ansicht vergrößern oder verkleinern">\n    <div class="invoice-zoom-group">\n      <button type="button" class="secondary" id="invoiceZoomOut" aria-label="Verkleinern">−</button>\n      <button type="button" class="secondary" id="invoiceZoomFit">Ganze Seite</button>\n      <button type="button" class="secondary" id="invoiceZoomIn" aria-label="Vergrößern">+</button>\n    </div>\n    <div id="invoicePageControls" class="invoice-page-controls hidden">\n      <button type="button" class="secondary" id="invoicePrevPage" aria-label="Vorherige Seite">‹</button>\n      <span id="invoicePageLabel" aria-live="polite"></span>\n      <button type="button" class="secondary" id="invoiceNextPage" aria-label="Nächste Seite">›</button>\n    </div>\n  </div>\n  <div id="invoicePreviewLoading" role="status">Rechnung wird geladen …</div>\n  <div id="invoicePreviewScroll" class="hidden"><div id="invoicePreviewCanvas"><img id="invoicePreviewImage" alt="Vollständige Rechnungsvorschau" draggable="false" /></div></div>\n  <iframe id="invoicePreviewFrame" class="hidden" title="Rechnungsvorschau" src="about:blank"></iframe>\n</dialog>\n\n<dialog id="invoiceMailDialog"><form id="invoiceMailForm" class="dialog-card">\n  <div class="dialog-head"><div><h2>Rechnung per E-Mail</h2><p class="muted" id="mailFrom"></p></div><button type="button" class="icon-btn" id="mailClose" aria-label="Schließen">×</button></div>\n  <div class="form-grid">\n    <label class="span2">An<input id="mailTo" type="email" required maxlength="254"></label>\n    <label class="span2">Betreff<input id="mailSubject" required maxlength="300"></label>\n    <label class="span2">Nachricht<textarea id="mailBody" rows="9" required maxlength="18000"></textarea></label>\n    <div class="span2 mail-attachment"><b>PDF-Anhang</b><div id="mailAttachment"></div></div>\n    <p class="span2 muted" id="mailStatus" role="status"></p>\n  </div>\n  <div class="dialog-actions"><button type="button" id="mailCancel" class="secondary">Schließen</button><button type="submit" class="primary" id="mailSend" disabled>Rechnung senden</button></div>\n</form></dialog>\n\n<dialog id="donationDialog"><form id="donationForm" class="dialog-card">\n  <div class="dialog-head"><div><h2 id="donTitle">Spende erfassen</h2><p class="muted">Geld- und Sachspenden getrennt verwalten</p></div><button type="button" class="icon-btn" id="closeDon">×</button></div>\n  <input type="hidden" id="donId">\n  <div class="form-grid">\n    <label class="span2">Spender / Unternehmen (leer = anonym)<input id="donDonor"></label>\n    <label>Kontakt / E-Mail<input id="donContact"></label><label>Adresse<input id="donAddress"></label>\n    <label>Spendenart<select id="donKind"><option>Geldspende</option><option>Sachspende</option></select></label>\n    <label>Verwendungszweck / Aktion<input id="donPurpose" placeholder="z. B. Fahrzeug, Feuerwehrfest"></label>\n    <label><span id="donAmountLabel">Zugesagter Betrag (€)</span><input id="donAmount" type="number" min="0" step="0.01" value="0" required></label>\n    <label id="donReceivedField">Bereits eingegangen (€)<input id="donReceived" type="number" min="0" step="0.01" value="0" required></label>\n    <label id="donItemReceivedField" class="checkbox-line hidden"><input type="checkbox" id="donItemReceived">Sachspende erhalten</label>\n    <label>Letzter Eingang / Übergabe<input id="donDate" type="date"></label><label id="donMethodField">Zahlungsart<select id="donMethod"><option value="">Nicht angegeben</option><option>Überweisung</option><option>Bar</option><option>Pfandspende</option><option>Sonstige</option></select></label>\n    <label class="span2" id="donDescField">Beschreibung<textarea id="donDescription" rows="2"></textarea></label>\n    <label class="checkbox-line"><input id="donThanked" type="checkbox">Dank verschickt</label>\n    <label class="checkbox-line"><input id="donCancelled" type="checkbox">Zusage storniert</label>\n    <label class="span2">Notizen<textarea id="donNotes" rows="3"></textarea></label>\n  </div>\n  <div class="document-actions hidden" id="donDocs"><button type="button" class="secondary" id="donReceipt">Empfangsbestätigung drucken</button></div>\n  <div class="dialog-actions"><span class="spacer"></span><button type="button" class="secondary" id="donCancel">Abbrechen</button><button type="submit" class="primary">Speichern</button></div>\n</form></dialog>\n\n<script src="/app.js?v=2.3.8"></script>\n</body>\n</html>\n'
+STYLES_CSS = ':root{--bg:#f5f1eb;--surface:#fffdf9;--surface2:#f0ebe4;--text:#211d1b;--muted:#726a65;--line:#ddd4cb;--accent:#a71d2a;--accent2:#861620;--ok:#2e6b4f;--warn:#9a5b17;--danger:#a71d2a;--shadow:0 16px 42px rgba(45,34,28,.08);font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text);background:var(--bg)}*{box-sizing:border-box}html,body{margin:0;min-width:320px;min-height:100%;background:var(--bg);color:var(--text)}button,input,select,textarea{font:inherit}.hidden{display:none!important}.card{background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}.pad{padding:22px}.eyebrow{text-transform:uppercase;letter-spacing:.12em;font-size:11px;font-weight:800;color:var(--accent);margin:0}.muted{color:var(--muted)}.hint{font-size:.84rem;color:var(--muted);line-height:1.45}.brand-mark{width:52px;height:52px;border-radius:16px;background:var(--accent);color:white;display:grid;place-items:center;font-weight:800;margin-bottom:18px}.brand-mark.small{width:42px;height:42px;border-radius:13px;margin:0}.login-shell{min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at top left,#f7e7e8 0,transparent 34%),var(--bg)}.login-card{width:min(470px,100%);padding:30px}.login-card h1{font-size:30px;margin:5px 0 8px}.intro{line-height:1.55;margin-bottom:20px}.login-tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:18px}label{display:flex;flex-direction:column;gap:7px;font-size:.9rem;font-weight:700;margin-bottom:14px}input,select,textarea{border:1px solid var(--line);border-radius:12px;padding:11px 12px;background:#fff;color:var(--text);outline:none;min-height:42px}textarea{resize:vertical;line-height:1.4}input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(167,29,42,.1)}button{border:0;border-radius:11px;padding:10px 14px;font-weight:750;cursor:pointer}.primary{background:var(--accent);color:#fff}.primary:hover{background:var(--accent2)}.secondary{background:#fff;color:var(--accent);border:1px solid var(--accent)}.ghost{background:#332d29;color:#fff}.danger{background:var(--accent);color:#fff}.link-btn{background:transparent;color:var(--accent);padding:6px}.full{width:100%}.compact{padding:7px 10px}.app{min-height:100vh;display:grid;grid-template-columns:250px 1fr}.sidebar{background:#211d1b;color:#fff;padding:28px 18px;display:flex;flex-direction:column;gap:30px;position:sticky;top:0;height:100vh}.sidebar-brand{display:flex;gap:12px;align-items:center;padding:0 8px}.sidebar-brand small{display:block;color:#bdb5b0;margin-top:2px}.sidebar nav{display:flex;flex-direction:column;gap:6px}.nav-btn{text-align:left;background:transparent;color:#cfc7c2;padding:12px 14px;border-radius:12px}.nav-btn.active,.nav-btn:hover{background:var(--accent);color:#fff}.sidebar-bottom{margin-top:auto;border-top:1px solid #3a3430;padding:18px 8px 2px;display:grid;gap:8px}.sidebar-bottom small{color:#cfc7c2}.main{min-width:0}.topbar{padding:30px 34px 20px;display:flex;align-items:flex-end;justify-content:space-between;gap:20px}.topbar h1{font-size:30px;margin:2px 0 0}.top-actions{display:flex;gap:10px;align-items:center}.top-actions select{width:126px}.mobile-nav{display:none}.view{padding:12px 34px 42px}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:8px 0 18px}.stat{padding:19px}.stat span,.stat small{display:block;color:var(--muted);font-size:12px}.stat strong{display:block;font-size:23px;margin:3px 0}.grid2{display:grid;grid-template-columns:1fr 1.15fr;gap:18px;margin-bottom:18px}.section-head{display:flex;justify-content:space-between;align-items:center}.section-head h2{font-size:21px;margin:3px 0 18px}.packages{display:grid;gap:14px}.packages div{display:flex;justify-content:space-between;padding:13px 14px;border:1px solid var(--line);border-radius:12px;background:#fff}.status-row{display:grid;grid-template-columns:155px 1fr 34px;gap:10px;align-items:center;margin:12px 0;font-size:.9rem}.bar{height:10px;background:var(--surface2);border-radius:99px;overflow:hidden}.bar>i{display:block;height:100%;background:var(--accent);border-radius:99px}.recent{display:flex;flex-direction:column}.recent-item{border:0;border-bottom:1px solid var(--line);background:transparent;display:grid;grid-template-columns:40px 1fr auto;gap:12px;align-items:center;padding:12px 0;text-align:left;color:var(--text)}.recent-item:last-child{border-bottom:0}.recent-item small{display:block;color:var(--muted);margin-top:2px}.company-bubble{width:40px;height:40px;border-radius:12px;background:var(--surface2);display:grid;place-items:center;font-weight:800}.badge{display:inline-flex;align-items:center;border-radius:99px;padding:5px 9px;background:var(--surface2);font-size:.78rem;font-weight:750}.badge.ok{background:#e6f1eb;color:var(--ok)}.badge.warn{background:#fff0d7;color:var(--warn)}.toolbar{display:flex;gap:10px;padding:12px;margin-bottom:14px;box-shadow:none}.toolbar input{flex:1;min-width:180px}.table-wrap{overflow:auto;box-shadow:none}table{border-collapse:collapse;width:100%;min-width:900px}th,td{text-align:left;padding:13px 14px;border-bottom:1px solid var(--line);font-size:.9rem}th{font-size:.78rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);background:var(--surface2)}td small{display:block;color:var(--muted);margin-top:3px}.settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}.row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}.compact-form{align-self:start}.toast{position:fixed;right:18px;top:18px;z-index:2000;background:#211d1b;color:#fff;padding:12px 16px;border-radius:10px;opacity:0;transform:translateY(-8px);pointer-events:none;transition:.2s}.toast.show{opacity:1;transform:translateY(0)}\n/* Sponsor dialog: opaque, readable and iPhone friendly */\ndialog{border:1px solid var(--line);padding:0;border-radius:20px;max-width:700px;width:calc(100% - 24px);max-height:88dvh;background:var(--surface);color:var(--text);box-shadow:0 28px 80px rgba(20,14,12,.32);overflow:auto}dialog::backdrop{background:rgba(18,12,10,.72);backdrop-filter:blur(2px)}.dialog-card{padding:24px;background:var(--surface)}.dialog-head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:18px}.dialog-head h2{margin:0}.icon-btn{background:var(--surface2);font-size:26px;line-height:1;padding:5px 10px}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.span2{grid-column:span 2}.checkbox-line{flex-direction:row;align-items:center;gap:10px;padding-top:28px}.checkbox-line input{width:22px;height:22px}.document-actions{display:flex;gap:8px;padding:16px 0;border-top:1px solid var(--line)}.dialog-actions{display:flex;gap:10px;align-items:center;padding-top:14px;border-top:1px solid var(--line);position:sticky;bottom:0;background:var(--surface);padding-bottom:max(10px,env(safe-area-inset-bottom))}.spacer{flex:1}\n@media(max-width:980px){.app{grid-template-columns:1fr}.sidebar{display:none}.mobile-nav{display:flex;padding:0 20px 14px;gap:6px;overflow:auto}.mobile-nav .nav-btn{white-space:nowrap;color:var(--text);border:1px solid transparent}.mobile-nav .nav-btn.active{background:#f6e3e5;color:var(--accent);border-color:#ecc8cc}.topbar{padding:22px 20px 16px;align-items:flex-start}.view{padding:6px 20px 32px}.stats{grid-template-columns:1fr 1fr}.grid2,.settings-grid{grid-template-columns:1fr}}\n@media(max-width:620px){.topbar{display:grid;padding-left:14px;padding-right:14px}.topbar h1{font-size:25px}.top-actions{width:100%}.top-actions button{flex:1}.mobile-nav{padding-left:14px;padding-right:14px}.view{padding-left:14px;padding-right:14px}.stats{grid-template-columns:1fr}.toolbar{display:grid}.form-grid,.row2{grid-template-columns:1fr}.span2{grid-column:auto}.document-actions{display:grid}.status-row{grid-template-columns:125px 1fr 26px;font-size:.82rem}dialog{position:fixed;inset:auto 0 0 0;margin:0;width:100vw;max-width:none;max-height:88dvh;border-radius:22px 22px 0 0}.dialog-card{padding:20px 16px calc(16px + env(safe-area-inset-bottom))}.dialog-actions{flex-wrap:wrap}.dialog-actions .spacer{display:none}.dialog-actions button{flex:1;min-width:105px}.recent-item{grid-template-columns:38px 1fr}.recent-item .badge{grid-column:2;justify-self:start}}\n/* V2: finanzielle Übersicht und Spenden */\n:root{--bg:#f4f6f8;--surface:#fff;--surface2:#eef1f4;--text:#202630;--muted:#636c79;--line:#e1e5eb;--accent:#a71d2a;--shadow:0 6px 26px rgba(30,40,55,.055)}\n.sidebar{background:#20252d}.sidebar-bottom{border-color:#3a424c}.sidebar-brand small{color:#c3cbd6}.ghost{background:#303946}.card{border-radius:14px}.topbar{align-items:center}.finance-hero{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:25px 28px;background:#282f39;color:#fff;border:0;margin:8px 0 18px;min-height:145px}.finance-hero>div:first-child{min-width:210px}.finance-hero span,.finance-hero small{display:block;color:#cad2dc;font-size:13px}.finance-hero strong{display:block;font-size:clamp(28px,4vw,47px);letter-spacing:-.04em;margin:4px 0;font-weight:800;font-variant-numeric:tabular-nums}.hero-breakdown{display:grid;grid-template-columns:repeat(3,minmax(100px,1fr));gap:16px;flex:1;max-width:55%}.hero-breakdown>div{background:#363e4a;border-radius:10px;padding:14px}.hero-breakdown b{display:block;margin-top:8px;font-size:17px;font-variant-numeric:tabular-nums}.stats{margin-bottom:14px}.stat strong{font-variant-numeric:tabular-nums}.top-actions{flex-wrap:wrap;justify-content:flex-end}.top-actions select{width:auto}.toolbar{flex-wrap:wrap}.checklist{margin:10px 0 16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg)}.check-item{flex-direction:row;align-items:center;font-weight:500;margin:0;padding:5px 0;gap:10px}.check-item input{width:20px;height:20px;min-height:20px;accent-color:var(--accent);flex:none}.task-row{grid-template-columns:1fr auto}.task-row small{max-width:330px;line-height:1.45}.checkbox-line input{min-height:22px;accent-color:var(--accent)}.donation-table{min-width:760px}\n@media(max-width:980px){.hero-breakdown{max-width:100%}.finance-hero{align-items:stretch;flex-direction:column}.topbar{align-items:flex-start}}\n@media(max-width:620px){.finance-hero{padding:20px;gap:16px}.hero-breakdown{grid-template-columns:1fr 1fr}.hero-breakdown>div:last-child{grid-column:span 2}.stats{grid-template-columns:1fr 1fr;gap:8px}.stat{padding:13px;min-width:0}.stat strong{font-size:19px;overflow-wrap:anywhere}.top-actions{justify-content:flex-start}.top-actions button{white-space:nowrap;min-width:83px}.task-row{grid-template-columns:1fr auto}.task-row .badge{grid-column:auto;justify-self:end}.mobile-nav .nav-btn{padding:10px 11px}}\n\n.annual-actions{display:flex;justify-content:flex-end;margin-bottom:12px}.mobile-logout{margin-left:auto}.hero-breakdown b{overflow-wrap:anywhere}.top-actions button{min-height:42px}\n\n.update-card{margin-bottom:18px}.update-card .section-head h2{margin-bottom:4px}.update-card .section-head p{margin:0 0 15px;line-height:1.45;font-size:13px}.update-versions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:12px}.update-versions>div{padding:14px;border:1px solid var(--line);border-radius:11px;background:var(--bg)}.update-versions small,.update-versions strong{display:block}.update-versions small{font-size:12px;color:var(--muted)}.update-versions strong{margin-top:5px;font-size:20px}.update-copy{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:start}.update-copy textarea{width:100%;font:13px/1.5 monospace;overflow-wrap:anywhere;resize:vertical}.update-history-entry{border-top:1px solid var(--line);padding:13px 0}.update-history-entry ul{padding-left:20px;margin:6px 0}.update-history-entry li{margin:3px 0;line-height:1.45}.update-history-entry small{color:var(--muted);margin-left:8px}.update-history-entry .badge{margin-left:8px}@media(max-width:620px){.update-card .section-head{flex-wrap:wrap;gap:6px}.update-copy{grid-template-columns:minmax(0,1fr)}.update-copy textarea{font-size:16px}.update-card #checkUpdate{width:100%}}\n/* Sponsor overview: responsive native disclosure rows, no horizontal table. */\n.sponsor-list{width:100%;min-width:0;max-width:100%;box-shadow:none;border-radius:14px}\n.sponsor-entry{min-width:0;max-width:100%;border-bottom:1px solid var(--line)}\n.sponsor-entry:last-child{border-bottom:0}\n.sponsor-summary{list-style:none;display:grid;grid-template-columns:minmax(0,1fr) 18px;gap:12px;align-items:center;padding:15px 18px;min-height:68px;cursor:pointer;min-width:0;max-width:100%;border-radius:8px}\n.sponsor-summary::-webkit-details-marker{display:none}\n.sponsor-summary::marker{content:""}\n.sponsor-summary:hover{background:#f8f9fa}\n.sponsor-summary:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}\n.sponsor-summary-main{display:flex;flex-direction:column;gap:6px;min-width:0}\n.sponsor-name{font-weight:750;font-size:1rem;line-height:1.35;overflow-wrap:anywhere}\n.sponsor-meta{display:flex;gap:5px 8px;align-items:center;flex-wrap:wrap;font-size:.81rem;line-height:1.4;color:var(--muted);min-width:0}\n.sponsor-package,.sponsor-price{font-weight:600;white-space:nowrap;max-width:100%;overflow-wrap:normal}\n.sponsor-price{font-variant-numeric:tabular-nums}\n.sponsor-payment{font-size:.72rem;padding:3px 8px;white-space:nowrap}\n.sponsor-chevron{width:9px;height:9px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(45deg);justify-self:center;align-self:center;margin-top:-4px}\n.sponsor-entry[open]>.sponsor-summary{background:#f8f9fa;border-radius:13px 13px 0 0}\n.sponsor-entry[open] .sponsor-chevron{transform:rotate(225deg);margin-top:4px}\n.sponsor-expanded{border-top:1px solid var(--line);padding:16px 18px 18px;background:var(--surface);min-width:0;max-width:100%}\n.sponsor-entry:last-child .sponsor-expanded{border-radius:0 0 13px 13px}\n.sponsor-detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}\n.sponsor-panel{min-width:0;border:1px solid var(--line);border-radius:11px;padding:13px;background:var(--bg)}\n.sponsor-panel-wide{grid-column:1/-1}\n.sponsor-panel h3{margin:0 0 9px;font-size:.86rem}\n.sponsor-panel dl{margin:0;display:grid;gap:9px}\n.sponsor-fact{min-width:0}\n.sponsor-fact dt{font-size:.75rem;color:var(--muted);line-height:1.35}\n.sponsor-fact dd{margin:2px 0 0;font-size:.9rem;line-height:1.45;overflow-wrap:anywhere;white-space:pre-wrap}\n.sponsor-panel .hint{margin:0}\n.sponsor-panel-heading{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;align-items:center;margin-bottom:8px}\n.sponsor-panel-heading h3{margin:0}\n.sponsor-benefits{list-style:none;margin:0;padding:0;display:grid;gap:7px}\n.sponsor-benefits li{display:grid;grid-template-columns:18px minmax(0,1fr);gap:7px;align-items:start;font-size:.88rem;line-height:1.4;overflow-wrap:anywhere}\n.sponsor-benefit-mark{font-weight:750;color:var(--muted)}\n.sponsor-benefit-mark.done{color:var(--ok)}\n.sponsor-note{margin:0;white-space:pre-wrap;font-size:.9rem;line-height:1.5;overflow-wrap:anywhere}\n.sponsor-detail-actions{display:flex;justify-content:flex-end;margin-top:12px}\n.sponsor-detail-actions button{min-height:44px}\n.sponsor-empty{margin:0;padding:18px}\n@media(max-width:620px){\n  .sponsor-summary{padding:13px 14px;min-height:66px;gap:8px}\n  .sponsor-expanded{padding:12px}\n  .sponsor-detail-grid{grid-template-columns:minmax(0,1fr);gap:9px}\n  .sponsor-detail-actions button{width:100%}\n}\n\n/* Compact sponsor filters and overflow actions. */\n#sponsorsView .sponsor-toolbar{display:grid;grid-template-columns:minmax(0,1fr) minmax(130px,190px) 44px;align-items:center;gap:8px;padding:10px;overflow:visible}\n.sponsor-toolbar input,.sponsor-toolbar select{width:100%;min-width:0;max-width:100%;min-height:44px}\n.sponsor-tools{position:relative;min-width:0}\n.sponsor-tools>summary{list-style:none;display:grid;place-items:center;min-height:44px;width:44px;border:1px solid var(--line);border-radius:11px;background:var(--surface);color:var(--accent);font-size:27px;font-weight:700;line-height:1;cursor:pointer}\n.sponsor-tools>summary::-webkit-details-marker{display:none}\n.sponsor-tools>summary::marker{content:""}\n.sponsor-tools>summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}\n.sponsor-tools[open]>summary{background:#f6e3e5;border-color:#ecc8cc}\n.sponsor-tools-panel{position:absolute;z-index:20;right:0;top:calc(100% + 6px);width:210px;max-width:calc(100vw - 48px);background:var(--surface);border:1px solid var(--line);border-radius:11px;box-shadow:0 10px 24px rgba(30,40,55,.15);overflow:hidden}\n.sponsor-tools-panel button{display:block;width:100%;text-align:left;white-space:normal;min-height:44px;padding:12px 14px;border:0;border-radius:0;background:var(--surface);color:var(--text);font-size:.87rem;font-weight:600;overflow-wrap:anywhere}\n.sponsor-tools-panel button+button{border-top:1px solid var(--line)}\n.sponsor-tools-panel button:hover,.sponsor-tools-panel button:focus-visible{background:var(--surface2)}\n@media(max-width:620px){\n  #sponsorsView .sponsor-toolbar{grid-template-columns:minmax(0,1fr) 44px}\n  .sponsor-toolbar #searchInput{grid-column:1/-1}\n}\n\n/* Annual festival editor and selectable benefit catalogue. */\n.festival-form{display:grid;gap:14px;min-width:0}\n.festival-form h2{margin:0 0 10px;font-size:1.13rem}\n.festival-form .section-head{margin-bottom:10px}\n.festival-form .form-grid>*,.festival-form label,.festival-form input,.festival-form textarea,.festival-form select{min-width:0;max-width:100%}\n.festival-form input[type=date],.festival-form input[type=time],#sponsorDialog input[type=date]{-webkit-appearance:none;appearance:none;min-width:0;max-width:100%;width:100%;min-height:44px}\n.festival-copy{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:8px;margin-top:18px}\n.festival-copy button,.festival-add button{min-height:44px;white-space:normal}\n.festival-add{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;margin-top:10px}\n.festival-add input{width:100%;min-width:0}\n.festival-catalog{display:grid;gap:1px;border:1px solid var(--line);border-radius:11px;background:var(--line);overflow:hidden}\n.fest-catalog-row{display:grid;grid-template-columns:minmax(0,1fr) 44px;align-items:center;gap:8px;padding:5px 10px;background:var(--surface2)}\n.fest-catalog-row span{overflow-wrap:anywhere;line-height:1.4;font-size:.92rem}\n.fest-remove{border:0;background:transparent;color:var(--accent);font-size:1.35rem;min-height:44px;width:44px;padding:0}\n.festival-packages{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}\n.festival-package{padding:14px;border:1px solid var(--line);border-radius:12px;min-width:0;background:var(--bg)}\n.festival-package h3{margin:0 0 9px;font-size:1.05rem}\n.festival-package .checklist{background:var(--surface);padding:9px}\n.festival-package .check-item,.sponsor-choice-list .check-item{min-height:42px}\n.festival-package .check-item span,.sponsor-choice-list .check-item span,#benefitChecks .check-item span{min-width:0;overflow-wrap:anywhere}\n.festival-package .check-item input,.sponsor-choice-list .check-item input,#benefitChecks .check-item input{width:20px;height:20px;flex-shrink:0;accent-color:var(--accent)}\n.fest-price-label{display:block;margin-bottom:12px}\n.festival-save{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}\n.festival-save .hint{margin:0}\n.sponsor-choice-heading{margin:0 0 8px}\n.sponsor-choice-heading .hint{margin:6px 0 0;font-weight:400}\n.sponsor-choice-list small{display:block;font-weight:400;color:var(--muted);font-size:.72rem}\n.mobile-logout-settings{display:none;margin-top:15px}\n@media(max-width:980px){.festival-packages{grid-template-columns:1fr}.mobile-logout-settings{display:block}}\n@media(max-width:620px){\n .festival-form .pad{padding:14px}\n .festival-copy,.festival-add{grid-template-columns:minmax(0,1fr)}\n .festival-copy button,.festival-add button,.festival-save button{width:100%}\n .festival-save button{white-space:normal}\n .mobile-nav .nav-btn[data-view=festival]{font-size:clamp(11px,3vw,14px)}\n}\n\n.year-loading .view{pointer-events:none;opacity:.65}.festival-saving{pointer-events:none;opacity:.75}\n#sponsorDialog .form-grid>label{min-width:0;max-width:100%}\n\n/* Private sponsor artwork and the responsive production checklist. */\n#tasksView .work-card{margin-bottom:18px;min-width:0}\n.work-card .section-head{margin-bottom:10px}\n.work-card .section-head h2{margin-bottom:5px}\n.work-card .section-head p{margin:0}\n.work-controls{display:grid;grid-template-columns:minmax(0,1.3fr) repeat(2,minmax(0,1fr));align-items:end;gap:8px;margin-bottom:12px}\n.work-controls>label{min-width:0;margin:0}\n.work-controls select{width:100%;min-width:0;max-width:100%;min-height:44px}\n.work-check{display:flex;flex-direction:row;align-items:center;gap:9px;min-height:42px;font-size:.88rem;margin:0;line-height:1.35;cursor:pointer}\n.work-check input[type=checkbox]{width:21px;height:21px;min-width:21px;min-height:21px;flex:none;accent-color:var(--accent)}\n.work-progress{padding:12px 0}\n.work-progress>div:first-child{display:flex;gap:6px 12px;flex-wrap:wrap;justify-content:space-between;font-size:.85rem}\n#workMissingLogos{color:var(--muted)}\n.work-track{height:8px;background:var(--surface2);border-radius:8px;overflow:hidden;margin-top:8px}\n.work-track i{display:block;height:100%;width:0;background:var(--ok);border-radius:8px}\n.work-rows{display:grid;min-width:0;border:1px solid var(--line);border-radius:12px;overflow:hidden}\n.work-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center;padding:12px;border-bottom:1px solid var(--line);min-width:0}\n.work-row:last-child{border-bottom:0}\n.work-row.done{background:#f2f8f4}\n.work-sponsor{display:flex;gap:12px;align-items:center;min-width:0;cursor:pointer;margin:0}\n.work-sponsor input[type=checkbox]{width:24px;height:24px;min-width:24px;min-height:24px;flex:none;accent-color:var(--accent)}\n.work-sponsor>span{display:flex;flex-direction:column;gap:4px;min-width:0}\n.work-sponsor b{font-size:.94rem;overflow-wrap:anywhere;line-height:1.35}\n.work-sponsor small{font-weight:400;color:var(--muted);font-size:.75rem;line-height:1.35;overflow-wrap:anywhere}\n.work-row-end{min-width:0;display:flex;flex-direction:column;align-items:flex-end;gap:5px}\n.logo-label{font-size:.74rem;white-space:nowrap;font-weight:600;color:var(--muted)}\n.logo-label.ok{color:var(--ok)}\n.logo-label.missing{color:var(--accent)}\n.logo-download{font-size:.8rem;color:var(--accent);font-weight:650;overflow-wrap:anywhere;text-decoration:underline;text-underline-offset:2px;max-width:100%}\n.work-row-end .logo-download{min-height:36px;display:flex;align-items:center;text-align:right}\n.work-empty{margin:0;padding:16px;line-height:1.4;font-size:.88rem}\n.logo-editor{min-width:0;border:1px solid var(--line);border-radius:12px;background:var(--bg);padding:13px;margin:6px 0 15px}\n.logo-editor>b{display:block;margin-bottom:4px}\n.logo-editor label{margin-bottom:6px}\n.logo-editor .hint{margin:8px 0 0}\n.logo-editor input[type=file]{width:100%;max-width:100%;min-width:0;padding:9px;font-size:.85rem;background:var(--surface);overflow:hidden}\n.logo-editor input::file-selector-button{border:1px solid var(--line);border-radius:6px;background:var(--surface2);padding:7px;margin-right:8px;color:var(--text);font:inherit}\n.logo-stored{display:flex;gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap;padding:6px 0}\n.logo-stored>*{min-width:0;max-width:100%;overflow-wrap:anywhere}\n.logo-stored button{min-height:40px}\n.sponsor-panel .logo-download{display:inline-block;margin-top:8px}\n@media(max-width:720px){.work-controls{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.work-controls>label:first-child{grid-column:1/-1}}\n@media(max-width:440px){.work-row{grid-template-columns:minmax(0,1fr);gap:2px}.work-row-end{padding-left:36px;flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap}.work-row-end .logo-download{min-height:32px;text-align:left}.work-controls .work-check{font-size:.8rem;min-height:40px}}\n\n.invoice-layout-card{margin-bottom:18px;min-width:0}\n.invoice-layout-card>summary{display:flex;flex-direction:column;gap:3px;cursor:pointer;list-style:none;padding-right:25px;position:relative}\n.invoice-layout-card>summary::-webkit-details-marker{display:none}\n.invoice-layout-card>summary::after{content:"";position:absolute;right:3px;top:8px;width:9px;height:9px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:rotate(45deg)}\n.invoice-layout-card[open]>summary::after{transform:rotate(225deg);top:13px}\n.invoice-layout-card>summary b{font-size:1.05rem}\n.invoice-layout-card>summary span{font-size:.84rem;color:var(--muted)}\n.invoice-layout-card form{margin-top:16px;min-width:0}\n.invoice-layout-card form label,.invoice-layout-card input,.invoice-layout-card textarea{min-width:0;max-width:100%}\n.layout-import{border:1px solid var(--line);border-radius:11px;background:var(--bg);padding:12px;margin-bottom:15px}\n.layout-import label{margin:0}\n.layout-import p{margin:8px 0 0}\n.invoice-artwork{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px}\n.invoice-art-item{border:1px solid var(--line);border-radius:11px;padding:12px;min-width:0;background:var(--bg)}\n.invoice-art-item>b{display:block;margin-bottom:8px}\n.invoice-art-preview{width:auto;height:auto;max-width:100%;max-height:105px;background:white;object-fit:contain;display:block;margin-bottom:8px}\n.invoice-art-item input[type=file],.layout-import input[type=file]{font-size:.84rem;width:100%;overflow:hidden;background:var(--surface)}\n.invoice-art-item input::file-selector-button,.layout-import input::file-selector-button{border:1px solid var(--line);border-radius:6px;padding:7px;background:var(--surface2);color:var(--text);font:inherit}\n.invoice-art-item button{min-height:40px}\n@media(max-width:620px){.invoice-artwork{grid-template-columns:minmax(0,1fr)}.invoice-layout-card #invSave{width:100%;white-space:normal}}\n\n/* Invoice preview: persistent controls outside the PDF/HTML document. */\n#invoicePreviewDialog{position:fixed;inset:0;max-width:980px;width:calc(100% - 24px);height:92dvh;max-height:92dvh;margin:auto;overflow:hidden;padding:0;border-radius:16px}\n#invoicePreviewDialog[open]{display:flex;flex-direction:column}\n.invoice-preview-toolbar{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--surface);flex:0 0 auto;min-width:0}\n.invoice-preview-heading{min-width:0;flex:1}\n.invoice-preview-heading h2{margin:0;font-size:1.15rem}\n.invoice-preview-heading p{margin:3px 0 0;font-size:.82rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n.invoice-preview-toolbar .secondary{white-space:nowrap;flex:none;text-decoration:none;padding:10px 12px;border:1px solid var(--line);border-radius:8px;font-size:.88rem;color:var(--text);background:var(--surface);font-weight:600}\n.invoice-preview-toolbar .invoice-close{flex:none;display:flex;align-items:center;justify-content:center;min-width:44px;width:44px;height:44px;border-radius:10px;font-size:32px;line-height:1;border:1px solid var(--line)}\n#invoicePreviewFrame{display:block;flex:1;min-height:0;width:100%;border:0;background:#fff}\n#invoicePreviewFrame.hidden,#invoicePreviewDialog .hidden{display:none!important}\n#invoicePreviewLoading{flex:1;display:grid;place-items:center;padding:20px;text-align:center;color:var(--muted)}\n@media(max-width:620px){\n#invoicePreviewDialog{inset:0;width:100%;max-width:100%;height:100dvh;max-height:100dvh;margin:0;border:0;border-radius:0}\n.invoice-preview-toolbar{gap:8px;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top))}\n.invoice-preview-heading h2{font-size:1rem}\n.invoice-preview-toolbar .secondary{padding:10px 8px;font-size:.8rem}\n#invoicePreviewFrame{padding-bottom:env(safe-area-inset-bottom)}\n}\n\n/* The native PDF viewer on iOS crops embedded A4 pages. Use a fitted image\n   of the actual server-generated PDF, with explicit zoom and page controls. */\n.invoice-preview-toolbar .invoice-close{color:var(--text);-webkit-tap-highlight-color:transparent}\n.invoice-zoom-toolbar{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 12px;border-bottom:1px solid var(--line);background:var(--surface);min-width:0;flex-wrap:wrap}\n.invoice-zoom-group,.invoice-page-controls{display:flex;align-items:center;gap:6px}\n.invoice-zoom-toolbar button{min-width:40px;min-height:36px;padding:6px 10px;font-size:.85rem;line-height:1;font-weight:600;white-space:nowrap}\n.invoice-zoom-toolbar button:disabled{opacity:.42}\n.invoice-page-controls span{font-size:.8rem;white-space:nowrap}\n#invoicePreviewScroll{flex:1;min-width:0;min-height:0;width:100%;overflow:auto;overscroll-behavior:contain;background:#e8ebee;-webkit-overflow-scrolling:touch}\n#invoicePreviewCanvas{display:grid;place-items:center;min-width:100%;min-height:100%;width:max-content;padding:8px;box-sizing:border-box}\n#invoicePreviewImage{display:block;max-width:none;max-height:none;object-fit:contain;background:#fff;box-shadow:0 1px 5px #0002;user-select:none;-webkit-user-drag:none}\n@media(max-width:620px){\n.invoice-zoom-toolbar{padding:5px 10px;gap:4px}\n.invoice-zoom-toolbar button{min-height:38px;min-width:42px}\n#invoicePreviewScroll{margin-bottom:env(safe-area-inset-bottom)}\n}\n\n/* Compact nested dialog for adding an individual sponsor benefit. */\n#spAddBenefit{margin-top:10px;width:100%;min-height:44px}\n#extraBenefitDialog{width:calc(100% - 32px);max-width:440px;max-height:85dvh;border-radius:20px;margin:auto;inset:0}\n#extraBenefitDialog .dialog-card{padding:20px}\n#extraBenefitDialog .dialog-actions{position:static;margin-top:18px}\n#extraBenefitDialog .dialog-actions button{flex:1}\n#extraBenefitDialog input{width:100%;min-width:0}\n.payment-date-hint{display:block;margin:4px 0 0;font-weight:400}\n'
+APP_JS = 'const $ = s => document.querySelector(s);\nconst $$ = s => [...document.querySelectorAll(s)];\nconst state = { user:null, sponsors:[], donations:[], settings:{}, fest:null, festSaved:false, years:[], yearLoading:false, packages:{Bronze:125,Silber:150,Gold:300}, benefits:{}, statuses:[], year:new Date().getFullYear(), view:\'dashboard\' };\nconst euro = n => new Intl.NumberFormat(\'de-AT\',{style:\'currency\',currency:\'EUR\'}).format(Number(n||0));\nconst esc = s => String(s??\'\').replace(/[&<>\'"]/g,c=>({\'&\':\'&amp;\',\'<\':\'&lt;\',\'>\':\'&gt;\',"\'":\'&#39;\',\'"\':\'&quot;\'}[c]));\nfunction toast(msg){const el=$(\'#toast\');el.textContent=msg;el.classList.add(\'show\');setTimeout(()=>el.classList.remove(\'show\'),2800)}\nasync function api(url,opts={}){opts.credentials=\'same-origin\';if(opts.body && !(opts.body instanceof FormData))opts.headers={...(opts.headers||{}),\'Content-Type\':\'application/json\'};const r=await fetch(url,opts);let data={};try{data=await r.json()}catch{}if(!r.ok)throw new Error(data.error||`Fehler ${r.status}`);return data}\nfunction showLogin(){ $(\'#loginView\').classList.remove(\'hidden\'); $(\'#appView\').classList.add(\'hidden\'); }\nfunction showApp(){ $(\'#loginView\').classList.add(\'hidden\'); $(\'#appView\').classList.remove(\'hidden\'); $(\'#userName\').textContent=state.user.display_name; }\nfunction setAuthMode(mode){$(\'#loginForm\').classList.toggle(\'hidden\',mode!==\'login\');$(\'#registerForm\').classList.toggle(\'hidden\',mode!==\'register\');$(\'#showLogin\').className=mode===\'login\'?\'primary\':\'secondary\';$(\'#showRegister\').className=mode===\'register\'?\'primary\':\'secondary\'}\nasync function boot(){try{const me=await api(\'/api/me\');if(!me.user)return showLogin();state.user=me.user;showApp();await loadBase()}catch{showLogin()}}\nfunction applyFest(data){\n  state.fest=data.config;state.festSaved=data.saved;\n  state.packages=Object.fromEntries(Object.entries(data.config.packages).map(([name,p])=>[name,p.amount]));\n  state.benefits=Object.fromEntries(Object.entries(data.config.packages).map(([name,p])=>[name,p.benefits.join(\'\\n\')]));\n  state.catalog=data.config.catalog;\n  $(\'#dashboardPackages\').innerHTML=Object.entries(state.packages).map(([name,price])=>`<div><b>${esc(name)}</b><span>${esc(euro(price))}</span></div>`).join(\'\');\n  updateEventTitle();\n}\nfunction updateEventTitle(){\n  const f=state.fest, name=f?.event_name||state.settings.event_name||\'Jährliches Feuerwehrfest\';\n  $(\'#pageSub\').textContent=name+(f?.start_date?\' · \'+sponsorDate(f.start_date):\'\');\n}\nasync function loadBase(){\n  const year=state.year;\n  const [f,p,s,y]=await Promise.all([api(\'/api/fest/\'+year),api(\'/api/packages?year=\'+year),api(\'/api/settings\'),api(\'/api/years\')]);\n  if(year!==state.year)return;\n  state.statuses=p.statuses;state.settings=s.settings;state.years=y.years;applyFest(f);\n  const ys=new Set([year,...y.years]);\n  $(\'#yearSelect\').innerHTML=[...ys].sort((a,b)=>b-a).map(v=>`<option ${v==year?\'selected\':\'\'}>${v}</option>`).join(\'\');\n  const oldFilter=$(\'#statusFilter\').value;\n  $(\'#statusFilter\').innerHTML=\'<option value="">Alle Status</option>\'+state.statuses.map(v=>`<option>${esc(v)}</option>`).join(\'\');\n  $(\'#statusFilter\').value=oldFilter;\n  $(\'#spStatus\').innerHTML=state.statuses.map(v=>`<option>${esc(v)}</option>`).join(\'\');\n  fillSettings();\n  if(!festDirty||festEditorYear!==year)fillFestival();\n  await refresh();\n}\nasync function switchYear(year,openEditor=false){\n  if(state.yearLoading||festSaving||festCopyBusy){$(\'#yearSelect\').value=state.year;return}\n  if(!Number.isInteger(year)||year<2000||year>2100){$(\'#yearSelect\').value=state.year;return}\n  if(year===state.year){if(openEditor)setView(\'festival\');return}\n  if(festDirty&&!confirm(\'Nicht gespeicherte Fest-Einstellungen verwerfen?\')){$(\'#yearSelect\').value=state.year;return}\n  const previous=state.year;\n  state.yearLoading=true;state.year=year;\n  [\'#yearSelect\',\'#newYear\',\'#addSponsorTop\',\'#addDonationTop\'].forEach(id=>$(id).disabled=true);\n  $(\'.main\').classList.add(\'year-loading\');\n  try{await loadBase();festDirty=false;if(openEditor)setView(\'festival\')}\n  catch(e){state.year=previous;try{await loadBase()}catch{}toast(e.message)}\n  finally{state.yearLoading=false;$(\'.main\').classList.remove(\'year-loading\');[\'#yearSelect\',\'#newYear\',\'#addSponsorTop\',\'#addDonationTop\'].forEach(id=>$(id).disabled=false)}\n}\nasync function refresh(){const year=state.year;const [sp,db,don]=await Promise.all([api(`/api/sponsors?year=${year}`),api(`/api/dashboard?year=${year}`),api(`/api/donations?year=${year}`)]);if(year!==state.year)return;state.sponsors=sp.sponsors;state.donations=don.donations;renderSponsors();renderDashboard(db);renderDonations();renderFinance(db);renderTasks();state.dashboard=db}\nfunction renderDashboard(d){$(\'#statSponsors\').textContent=d.sponsors;$(\'#statPledged\').textContent=euro(d.pledged);$(\'#statPaid\').textContent=euro(d.paid);$(\'#statOpen\').textContent=euro(d.open);const total=Math.max(1,d.sponsors);$(\'#statusBars\').innerHTML=state.statuses.map(st=>{const n=d.by_status[st]||0;return `<div class="status-row"><span>${esc(st)}</span><div class="bar"><i style="width:${(n/total)*100}%"></i></div><b>${n}</b></div>`}).join(\'\');const rec=[...state.sponsors].sort((a,b)=>String(b.updated_at).localeCompare(String(a.updated_at))).slice(0,6);$(\'#recentSponsors\').innerHTML=rec.length?rec.map(s=>`<button class="recent-item" onclick="editSponsor(${s.id})"><span class="company-bubble">${esc(s.company.slice(0,1).toUpperCase())}</span><span><b>${esc(s.company)}</b><small>${esc(s.updated_by||s.contact||\'—\')}</small></span><span class="badge ${s.paid?\'ok\':s.status===\'Nachfassen\'?\'warn\':\'\'}">${s.paid?\'Bezahlt\':esc(s.status)}</span></button>`).join(\'\'):\'<p class="muted">Noch keine Sponsoren eingetragen.</p>\'}\nlet sponsorListYear = null;\nfunction sponsorDate(value){\n  const m=String(value||\'\').match(/^(\\d{4})-(\\d{2})-(\\d{2})$/);\n  return m ? m[3]+\'.\'+m[2]+\'.\'+m[1] : String(value||\'\');\n}\nfunction sponsorFact(label,value){\n  if(value===null||value===undefined||String(value).trim()===\'\')return \'\';\n  return `<div class="sponsor-fact"><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;\n}\nfunction sponsorEntry(s,isOpen){\n  const received=Number(s.received_amount||0);\n  const payment=s.paid?\'Bezahlt\':received>0?\'Teilzahlung\':\'Offen\';\n  const lines=benefitLines(s.benefits);\n  const completed=s.completed_benefits||[];\n  const contact=[\n    sponsorFact(\'Ansprechpartner\',s.contact),\n    sponsorFact(\'Adresszusatz\',s.address_addition),\n    sponsorFact(\'Adresse\',s.address),\n    sponsorFact(\'Telefon\',s.phone),\n    sponsorFact(\'E-Mail\',s.email)\n  ].join(\'\');\n  const financial=[\n    sponsorFact(\'Status\',s.status),\n    sponsorFact(\'Zahlungseingang\',euro(received)),\n    sponsorFact(\'Offener Betrag\',euro(Math.max(0,Number(s.amount||0)-received))),\n    sponsorFact(\'Letzter Zahlungseingang\',sponsorDate(s.payment_date)),\n    sponsorFact(\'Fällig am\',sponsorDate(s.due_date)),\n    sponsorFact(\'Interne Rechnungsnummer\',s.invoice_number),\n    sponsorFact(\'Rechnungsdatum\',sponsorDate(s.invoice_date))\n  ].join(\'\');\n  const advertising=lines.length?`<ul class="sponsor-benefits">${lines.map(x=>`<li><span class="sponsor-benefit-mark ${completed.includes(x)?\'done\':\'\'}" aria-label="${completed.includes(x)?\'Erledigt\':\'Offen\'}">${completed.includes(x)?\'✓\':\'○\'}</span><span>${esc(x)}</span></li>`).join(\'\')}</ul>`:\'<p class="muted hint">Keine Werbeleistungen vereinbart.</p>\';\n  const notes=s.notes&&String(s.notes).trim()?`<section class="sponsor-panel sponsor-panel-wide"><h3>Notizen</h3><p class="sponsor-note">${esc(s.notes)}</p></section>`:\'\';\n  return `<details class="sponsor-entry" data-sponsor-id="${Number(s.id)}"${isOpen?\' open\':\'\'}>\n    <summary class="sponsor-summary">\n      <span class="sponsor-summary-main">\n        <span class="sponsor-name">${esc(s.company)}</span>\n        <span class="sponsor-meta"><span class="sponsor-package">${esc(s.package)}</span><span aria-hidden="true">·</span><span class="sponsor-price">${esc(euro(s.amount))}</span><span class="badge ${s.paid?\'ok\':\'warn\'} sponsor-payment">${payment}</span></span>\n      </span>\n      <span class="sponsor-chevron" aria-hidden="true"></span>\n    </summary>\n    <div class="sponsor-expanded">\n      <div class="sponsor-detail-grid">\n        <section class="sponsor-panel"><h3>Kontaktdaten</h3>${contact?`<dl>${contact}</dl>`:\'<p class="muted hint">Keine Kontaktdaten hinterlegt.</p>\'}</section>\n        <section class="sponsor-panel"><h3>Status &amp; Zahlung</h3><dl>${financial}</dl></section>\n        <section class="sponsor-panel sponsor-panel-wide"><h3>Logo</h3><span class="logo-label ${s.logo_received?\'ok\':\'missing\'}">${s.logo_received?\'✓ Logo vorhanden\':\'Logo fehlt\'}</span>${s.logo_name?`<div><a class="logo-download" href="/api/sponsors/${Number(s.id)}/logo" download>${esc(s.logo_name)} herunterladen</a></div>`:\'\'}</section>\n        <section class="sponsor-panel sponsor-panel-wide"><div class="sponsor-panel-heading"><h3>Werbeleistungen</h3>${lines.length?benefitProgress(s):\'\'}</div>${advertising}</section>\n        ${notes}\n      </div>\n      <div class="sponsor-detail-actions"><button type="button" class="secondary" onclick="editSponsor(${Number(s.id)})">Bearbeiten</button></div>\n    </div>\n  </details>`;\n}\nfunction renderSponsors(){\n  const q=$(\'#searchInput\').value.trim().toLowerCase();\n  const f=$(\'#statusFilter\').value;\n  const list=$(\'#sponsorsBody\');\n  const opened=sponsorListYear===state.year?new Set([...list.querySelectorAll(\'details[open]\')].map(e=>e.dataset.sponsorId)):new Set();\n  sponsorListYear=state.year;\n  const rows=state.sponsors.filter(s=>!q||[s.company,s.contact,s.email,s.phone].some(x=>String(x||\'\').toLowerCase().includes(q))).filter(s=>!f||s.status===f);\n  list.innerHTML=rows.length?rows.map(s=>sponsorEntry(s,opened.has(String(s.id)))).join(\'\'):\'<p class="muted sponsor-empty">Keine Einträge gefunden.</p>\';\n}\nfunction setView(v){closeSponsorTools();state.view=v;if(v===\'settings\'){loadSystem(false);loadInvoiceLayout();loadMailSettings()}$$(\'.view\').forEach(x=>x.classList.add(\'hidden\'));$(`#${v}View`).classList.remove(\'hidden\');$$(\'.nav-btn\').forEach(x=>x.classList.toggle(\'active\',x.dataset.view===v));$(\'#pageTitle\').textContent={dashboard:\'Sponsoring & Spenden\',sponsors:\'Sponsoren verwalten\',donations:\'Spenden verwalten\',tasks:\'Offene Aufgaben\',settings:\'Einstellungen\',festival:\'Fest & Sponsoring\'}[v];updateEventTitle()}\nfunction fillSettings(){const s=state.settings;$(\'#setOrganization\').value=s.organization||\'\';$(\'#setEventName\').value=s.event_name||\'\';$(\'#setAddress\').value=s.address||\'\';$(\'#setEmail\').value=s.email||\'\';$(\'#setPhone\').value=s.phone||\'\';$(\'#setIban\').value=s.iban||\'\';$(\'#setBic\').value=s.bic||\'\';$(\'#setBank\').value=s.bank||\'\';$(\'#setPrefix\').value=s.invoice_prefix||\'\';$(\'#setDueDays\').value=s.default_due_days??14;$(\'#setTaxNote\').value=s.tax_note||\'\';$(\'#setShowInvoiceNumber\').checked=!!s.show_invoice_number}\nfunction openSponsor(s=null){if(state.yearLoading||!state.fest||sponsorSaving)return;$(\'#sponsorForm\').reset();$(\'#spId\').value=s?.id||\'\';$(\'#dialogTitle\').textContent=s?\'Sponsor bearbeiten\':\'Sponsor hinzufügen\';$(\'#spCompany\').value=s?.company||\'\';$(\'#spContact\').value=s?.contact||\'\';$(\'#spInvoiceSalutation\').value=s?.invoice_salutation||\'\';$(\'#spSalutationMode\').value=s?.salutation_mode||\'sie\';$(\'#spPhone\').value=s?.phone||\'\';$(\'#spEmail\').value=s?.email||\'\';$(\'#spAddressAddition\').value=s?.address_addition||\'\';$(\'#spAddress\').value=s?.address||\'\';const pack=s?.package||\'Bronze\';$(\'#spPackage\').value=pack;$(\'#spAmount\').value=s?.amount??state.packages[pack];$(\'#spStatus\').value=s?.status||\'Noch nicht kontaktiert\';$(\'#spReceived\').value=s?.received_amount??0;$(\'#spPaid\').checked=!!s?.paid;$(\'#paidLabel\').textContent=$(\'#spPaid\').checked?\'Vollständig bezahlt\':Number($(\'#spReceived\').value)>0?\'Teilzahlung\':\'Offen\';$(\'#spPaymentDate\').value=s?.payment_date||\'\';$(\'#spDueDate\').value=s?(s.due_date||\'\'):(state.fest?.payment_due||\'\');$(\'#spNotes\').value=s?.notes||\'\';initSponsorLogo(s);sponsorCurrentPackage=pack;initSponsorBenefits(s?benefitLines(s.benefits):benefitLines(state.benefits[pack]),s?.completed_benefits||[]);$(\'#deleteSponsor\').classList.toggle(\'hidden\',!s);$(\'#documentActions\').classList.toggle(\'hidden\',!s);$(\'#sponsorDialog\').showModal()}\nwindow.editSponsor=id=>openSponsor(state.sponsors.find(x=>x.id===id));\nfunction formSponsor(){return {year:state.year,company:$(\'#spCompany\').value,contact:$(\'#spContact\').value,invoice_salutation:$(\'#spInvoiceSalutation\').value,salutation_mode:$(\'#spSalutationMode\').value,phone:$(\'#spPhone\').value,email:$(\'#spEmail\').value,address:$(\'#spAddress\').value,address_addition:$(\'#spAddressAddition\').value,package:$(\'#spPackage\').value,amount:Number($(\'#spAmount\').value||0),status:$(\'#spStatus\').value,paid:$(\'#spPaid\').checked,received_amount:$(\'#spReceived\').value,completed_benefits:checkedBenefits(),payment_date:$(\'#spPaymentDate\').value,due_date:$(\'#spDueDate\').value,benefits:$(\'#spBenefits\').value,notes:$(\'#spNotes\').value,logo_received:$(\'#spLogoReceived\').checked,remove_logo:sponsorLogoRemove}}\nasync function saveSponsor(ev){\n  ev.preventDefault();if(sponsorSaving)return;\n  const id=$(\'#spId\').value,payload=formSponsor(),file=$(\'#spLogoFile\').files?.[0];\n  let body=JSON.stringify(payload),headers={};\n  if(file){\n    if(file.size>LOGO_MAX_BYTES){toast(\'Logodatei maximal 10 MB.\');return}\n    body=new FormData();body.append(\'payload\',JSON.stringify(payload));body.append(\'logo\',file);headers[\'X-FFNDF-Upload\']=\'1\';\n  }\n  sponsorSaving=true;\n  const form=$(\'#sponsorForm\');form.inert=true;\n  try{\n    await api(id?`/api/sponsors/${id}`:\'/api/sponsors\',{method:id?\'PUT\':\'POST\',body,headers});\n    $(\'#sponsorDialog\').close();await refresh();toast(\'Sponsor gespeichert\');\n  }catch(e){toast(e.message)}\n  finally{sponsorSaving=false;form.inert=false}\n}\nasync function ensureInvoice(s){if(s.invoice_number)return s;const d=await api(`/api/sponsors/${s.id}/invoice-number`,{method:\'POST\',body:\'{}\'});await refresh();return state.sponsors.find(x=>x.id===s.id)||{...s,...d}}\nfunction printDoc(s,isReceipt=false){const st=state.settings;if(!st.address||!st.iban){toast(\'Bitte zuerst Adresse und IBAN in den Einstellungen ergänzen.\');return}const w=window.open(\'\',\'_blank\');if(!w){toast(\'Pop-up wurde blockiert.\');return}const dateText=(isReceipt?s.payment_date:s.invoice_date)||new Date().toISOString().slice(0,10);const heading=isReceipt?\'Zahlungsbestätigung\':\'Rechnung\';const number=st.show_invoice_number?(isReceipt?`Bestätigung zu ${s.invoice_number||\'Sponsoring\'}`:(s.invoice_number||\'\')):\'\';const tax=st.tax_note?`<p style="margin-top:24px">${esc(st.tax_note).replace(/\\n/g,\'<br>\')}</p>`:\'\';const paidText=isReceipt?`Hiermit bestätigen wir den Zahlungseingang über <b>${euro(s.amount)}</b> für das Sponsoring-Paket <b>${esc(s.package)}</b>.`:`Bitte überweisen Sie <b>${euro(s.amount)}</b> unter Angabe der Rechnungsnummer auf das untenstehende Konto.`;const benefits=s.benefits?`<p><b>Gegenleistungen:</b><br>${esc(s.benefits).replace(/\\n/g,\'<br>\')}</p>`:\'\';w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${heading} ${esc(number)}</title><style>body{font-family:Arial,sans-serif;color:#222;margin:52px;line-height:1.45}.head{display:flex;justify-content:space-between;border-bottom:3px solid #a71d2a;padding-bottom:20px;margin-bottom:34px}.org{font-size:22px;font-weight:700}.muted{color:#666}h1{font-size:30px;margin:30px 0 6px}table{width:100%;border-collapse:collapse;margin:25px 0}td{padding:12px;border-bottom:1px solid #ddd}td:last-child{text-align:right}.total td{font-weight:700;border-top:2px solid #222}.foot{margin-top:50px;font-size:13px;color:#555}</style></head><body><div class="head"><div><div class="org">${esc(st.organization)}</div><div class="muted">${esc(state.fest?.event_name||st.event_name)}</div></div><div style="text-align:right">${esc(st.address).replace(/\\n/g,\'<br>\')}<br>${esc(st.email)} ${esc(st.phone)}</div></div><div>${[s.company,s.contact,s.address_addition,s.address].filter(Boolean).map(x=>esc(x).replace(/\\n/g,\'<br>\')).join(\'<br>\')}</div><h1>${heading}</h1><div class="muted">${esc(number)} · Datum: ${esc(dateText)}</div><p>Vielen Dank für die Unterstützung unseres Feuerwehrfestes.</p><table><tr><td>Sponsoring-Paket ${esc(s.package)}</td><td>${euro(s.amount)}</td></tr><tr class="total"><td>Gesamt</td><td>${euro(s.amount)}</td></tr></table><p>${paidText}</p>${benefits}${!isReceipt&&s.due_date?`<p>Fällig am: <b>${esc(s.due_date)}</b></p>`:\'\'}${tax}<div class="foot"><b>${esc(st.organization)}</b><br>${esc(st.bank)} · IBAN ${esc(st.iban)}${st.bic?\' · BIC \'+esc(st.bic):\'\'}</div><script>window.onload=()=>window.print()<\\/script></body></html>`);w.document.close()}\nlet invoicePreviewToken=0,invoicePreviewRequest=0,invoicePreviewAbort=null,invoicePreviewBlob=\'\',invoicePreviewBase=\'\',invoicePreviewPage=1,invoicePreviewPages=1,invoicePreviewZoom=1;\nfunction closeInvoicePreview(){\n  const dialog=$(\'#invoicePreviewDialog\');\n  if(dialog.open)dialog.close();\n}\nfunction releaseInvoiceImage(){\n  const image=$(\'#invoicePreviewImage\');\n  image.onload=null;image.onerror=null;image.removeAttribute(\'src\');\n  if(invoicePreviewBlob){URL.revokeObjectURL(invoicePreviewBlob);invoicePreviewBlob=\'\'}\n}\nfunction fitInvoiceImage(resetScroll=false){\n  const scroll=$(\'#invoicePreviewScroll\'),image=$(\'#invoicePreviewImage\');\n  if(scroll.classList.contains(\'hidden\')||!image.naturalWidth||!image.naturalHeight||scroll.clientHeight<=16||scroll.clientWidth<=16)return;\n  // At scale 1 both dimensions fit; never begin zoomed/cropped.\n  const scale=Math.min((scroll.clientWidth-16)/image.naturalWidth,(scroll.clientHeight-16)/image.naturalHeight,1)*invoicePreviewZoom;\n  image.style.width=Math.floor(image.naturalWidth*scale)+\'px\';\n  image.style.height=Math.floor(image.naturalHeight*scale)+\'px\';\n  if(resetScroll){scroll.scrollLeft=0;scroll.scrollTop=0}\n  $(\'#invoiceZoomOut\').disabled=invoicePreviewZoom<=1;\n  $(\'#invoiceZoomIn\').disabled=invoicePreviewZoom>=3;\n}\nfunction invoiceZoom(delta){\n  invoicePreviewZoom=Math.max(1,Math.min(3,invoicePreviewZoom+delta));\n  fitInvoiceImage(invoicePreviewZoom===1);\n}\n$(\'#invoiceZoomOut\').onclick=()=>invoiceZoom(-.25);\n$(\'#invoiceZoomIn\').onclick=()=>invoiceZoom(.25);\n$(\'#invoiceZoomFit\').onclick=()=>{invoicePreviewZoom=1;fitInvoiceImage(true)};\n$(\'#invoicePrevPage\').onclick=()=>{if(invoicePreviewPage>1)loadInvoicePage(invoicePreviewPage-1,invoicePreviewToken)};\n$(\'#invoiceNextPage\').onclick=()=>{if(invoicePreviewPage<invoicePreviewPages)loadInvoicePage(invoicePreviewPage+1,invoicePreviewToken)};\nwindow.addEventListener(\'resize\',()=>{if($(\'#invoicePreviewDialog\').open)fitInvoiceImage()});\nif(typeof ResizeObserver===\'function\'){const observer=new ResizeObserver(()=>fitInvoiceImage());observer.observe($(\'#invoicePreviewScroll\'))}\n$(\'#closeInvoicePreview\').onclick=closeInvoicePreview;\n$(\'#invoicePreviewDialog\').addEventListener(\'close\',()=>{\n  invoicePreviewToken++;invoicePreviewRequest++;\n  invoicePreviewAbort?.abort();invoicePreviewAbort=null;\n  releaseInvoiceImage();\n  invoicePreviewBase=\'\';\n  $(\'#invoicePreviewScroll\').classList.add(\'hidden\');\n  $(\'#invoiceZoomToolbar\').classList.add(\'hidden\');\n  $(\'#invoicePageControls\').classList.add(\'hidden\');\n  $(\'#invoicePreviewFrame\').src=\'about:blank\';\n  $(\'#invoicePreviewFrame\').classList.add(\'hidden\');\n  $(\'#invoicePdfDownload\').removeAttribute(\'href\');\n  $(\'#invoicePdfDownload\').classList.add(\'hidden\');$(\'#invoiceMailOpen\').classList.add(\'hidden\');\n  $(\'#invoicePrintPreview\').classList.add(\'hidden\');\n});\n$(\'#invoicePrintPreview\').onclick=()=>{\n  try{$(\'#invoicePreviewFrame\').contentWindow.print()}catch(e){toast(\'Bitte PDF speichern oder die Druckansicht verwenden.\')}\n};\nfunction showInvoiceHTML(url){\n  // If Poppler is not installed or rendering fails, force responsive HTML.\n  // Never fall back to the zoomed native PDF iframe on iOS.\n  releaseInvoiceImage();\n  $(\'#invoicePreviewScroll\').classList.add(\'hidden\');\n  $(\'#invoiceZoomToolbar\').classList.add(\'hidden\');\n  $(\'#invoicePreviewLoading\').classList.add(\'hidden\');\n  const frame=$(\'#invoicePreviewFrame\');\n  frame.classList.remove(\'hidden\');frame.src=url+\'?embedded=1&html=1\';\n  if(!state.settings.invoice_pdf_available)$(\'#invoicePrintPreview\').classList.remove(\'hidden\');\n}\nasync function loadInvoicePage(page,token){\n  const dialog=$(\'#invoicePreviewDialog\'),scroll=$(\'#invoicePreviewScroll\'),loading=$(\'#invoicePreviewLoading\'),image=$(\'#invoicePreviewImage\');\n  const requestId=++invoicePreviewRequest;\n  invoicePreviewAbort?.abort();\n  const controller=new AbortController();invoicePreviewAbort=controller;\n  const active=()=>token===invoicePreviewToken&&requestId===invoicePreviewRequest&&dialog.open;\n  invoicePreviewPage=page;\n  releaseInvoiceImage();\n  scroll.classList.add(\'hidden\');\n  $(\'#invoiceZoomToolbar\').classList.add(\'hidden\');\n  loading.textContent=\'Rechnung wird geladen …\';loading.classList.remove(\'hidden\');\n  try{\n    const response=await fetch(invoicePreviewBase+\'-preview/\'+page,{credentials:\'same-origin\',cache:\'no-store\',signal:controller.signal});\n    if(!response.ok)throw new Error(\'Ganzseitenvorschau nicht verfügbar.\');\n    const count=Number(response.headers.get(\'X-FFNDF-Page-Count\'));\n    if(!Number.isInteger(count)||count<page||count<1)throw new Error(\'Ungültige Seitenzahl.\');\n    const blob=await response.blob();\n    if(!active())return;\n    if(!blob.type.startsWith(\'image/\'))throw new Error(\'Ungültige Rechnungsvorschau.\');\n    invoicePreviewPages=count;invoicePreviewZoom=1;\n    invoicePreviewBlob=URL.createObjectURL(blob);\n    image.onload=()=>{\n      if(!active())return;\n      loading.classList.add(\'hidden\');\n      $(\'#invoiceZoomToolbar\').classList.remove(\'hidden\');\n      $(\'#invoicePageControls\').classList.toggle(\'hidden\',count<=1);\n      $(\'#invoicePageLabel\').textContent=page+\' / \'+count;\n      $(\'#invoicePrevPage\').disabled=page<=1;\n      $(\'#invoiceNextPage\').disabled=page>=count;\n      scroll.classList.remove(\'hidden\');\n      fitInvoiceImage(true);\n      requestAnimationFrame(()=>{if(active())fitInvoiceImage(true)});\n    };\n    image.onerror=()=>{if(active())showInvoiceHTML(invoicePreviewBase)};\n    image.src=invoicePreviewBlob;\n  }catch(e){if(active()&&e.name!==\'AbortError\'){toast(\'Ganzseitenvorschau nicht verfügbar – lesbare Druckansicht wird verwendet.\');showInvoiceHTML(invoicePreviewBase)}}\n}\nasync function invoiceCurrent(){\n  let s=state.sponsors.find(x=>x.id==$(\'#spId\').value);if(!s)return;\n  if(!state.settings.address||!state.settings.iban){toast(\'Bitte zuerst Adresse und IBAN in den Einstellungen ergänzen.\');return}\n  const dialog=$(\'#invoicePreviewDialog\'),loading=$(\'#invoicePreviewLoading\');\n  if(dialog.open)return;\n  const token=++invoicePreviewToken;\n  $(\'#invoicePreviewCompany\').textContent=s.company||\'\';\n  loading.textContent=\'Rechnung wird geladen …\';loading.classList.remove(\'hidden\');\n  $(\'#invoicePreviewFrame\').classList.add(\'hidden\');\n  $(\'#invoicePreviewScroll\').classList.add(\'hidden\');\n  $(\'#invoiceZoomToolbar\').classList.add(\'hidden\');\n  $(\'#invoicePdfDownload\').classList.add(\'hidden\');$(\'#invoiceMailOpen\').classList.add(\'hidden\');\n  $(\'#invoicePrintPreview\').classList.add(\'hidden\');\n  dialog.showModal();\n  try{\n    s=await ensureInvoice(s);\n    if(token!==invoicePreviewToken||!dialog.open)return;\n    const url=\'/api/sponsors/\'+Number(s.id)+\'/invoice\';\n    invoicePreviewBase=url;\n    if(state.settings.invoice_pdf_available){\n      $(\'#invoicePdfDownload\').href=url+\'.pdf\';\n      $(\'#invoicePdfDownload\').classList.remove(\'hidden\');$(\'#invoiceMailOpen\').classList.remove(\'hidden\');\n    }\n    if(state.settings.invoice_preview_available)await loadInvoicePage(1,token);\n    else showInvoiceHTML(url);\n  }catch(e){if(token===invoicePreviewToken&&dialog.open){loading.textContent=e.message;toast(e.message)}}\n}\nasync function receiptCurrent(){let s=state.sponsors.find(x=>x.id==$(\'#spId\').value);if(!s)return;if(!s.paid){toast(\'Sponsor zuerst als bezahlt markieren und speichern.\');return}try{s=await ensureInvoice(s);printDoc(s,true)}catch(e){toast(e.message)}}\n$(\'#showLogin\').onclick=()=>setAuthMode(\'login\');$(\'#showRegister\').onclick=()=>setAuthMode(\'register\');\n$(\'#loginForm\').addEventListener(\'submit\',async e=>{e.preventDefault();try{const d=await api(\'/api/login\',{method:\'POST\',body:JSON.stringify({email:$(\'#loginEmail\').value,password:$(\'#loginPassword\').value})});state.user=d.user;showApp();await loadBase()}catch(err){toast(err.message)}});\n$(\'#registerForm\').addEventListener(\'submit\',async e=>{e.preventDefault();try{const d=await api(\'/api/register\',{method:\'POST\',body:JSON.stringify({display_name:$(\'#regName\').value,email:$(\'#regEmail\').value,password:$(\'#regPassword\').value,registration_code:$(\'#regCode\').value})});state.user=d.user;showApp();await loadBase()}catch(err){toast(err.message)}});\n$(\'#logoutBtn\').onclick=async()=>{try{await api(\'/api/logout\',{method:\'POST\',body:\'{}\'});state.user=null;invoiceLayoutOwner=null;invoiceLayoutDraft=null;showLogin()}catch(e){toast(e.message)}};$(\'#mobileLogout\').onclick=()=>$(\'#logoutBtn\').click();\n$$(\'.nav-btn\').forEach(b=>b.addEventListener(\'click\',()=>setView(b.dataset.view)));$(\'#goSponsors\').onclick=()=>setView(\'sponsors\');$(\'#addSponsorTop\').onclick=()=>openSponsor();$(\'#closeDialog\').onclick=()=>$(\'#sponsorDialog\').close();$(\'#closeDialog2\').onclick=()=>$(\'#sponsorDialog\').close();$(\'#sponsorForm\').addEventListener(\'submit\',saveSponsor);$(\'#sponsorDialog\').addEventListener(\'cancel\',e=>{if(sponsorSaving)e.preventDefault()});\n$(\'#spPackage\').addEventListener(\'change\',()=>{\n  const p=$(\'#spPackage\').value;\n  if($(\'#spId\').value&&!confirm(\'Paket wechseln? Preis und vereinbarte Leistungen werden durch die Standardwerte dieses Pakets ersetzt.\')){$(\'#spPackage\').value=sponsorCurrentPackage;return}\n  const done=checkedBenefits();\n  sponsorCurrentPackage=p;$(\'#spAmount\').value=state.packages[p];\n  setSponsorBenefitSelection(benefitLines(state.benefits[p]),done);\n  syncSponsorPayment();\n});\n$(\'#spPaid\').addEventListener(\'change\',()=>{if($(\'#spPaid\').checked)$(\'#spReceived\').value=$(\'#spAmount\').value;else if(Number($(\'#spReceived\').value)>=Number($(\'#spAmount\').value))$(\'#spReceived\').value=0;syncSponsorPayment()});\n$(\'#spReceived\').oninput=syncSponsorPayment;$(\'#spAmount\').oninput=syncSponsorPayment;\n$(\'#searchInput\').addEventListener(\'input\',renderSponsors);$(\'#statusFilter\').addEventListener(\'change\',renderSponsors);$(\'#yearSelect\').addEventListener(\'change\',()=>switchYear(Number($(\'#yearSelect\').value)));function closeSponsorTools(){ $(\'#sponsorTools\').open=false; }\ndocument.addEventListener(\'click\',e=>{const tools=$(\'#sponsorTools\');if(tools.open&&!tools.contains(e.target))closeSponsorTools()});\ndocument.addEventListener(\'keydown\',e=>{if(e.key===\'Escape\'&&$(\'#sponsorTools\').open){closeSponsorTools();$(\'#sponsorTools summary\').focus()}});\n$(\'#exportBtn\').onclick=()=>{closeSponsorTools();location.href=`/api/export.csv?year=${state.year}`};\n$(\'#deleteSponsor\').onclick=async()=>{const id=$(\'#spId\').value;if(!id||!confirm(\'Sponsor wirklich löschen?\'))return;try{await api(`/api/sponsors/${id}`,{method:\'DELETE\'});$(\'#sponsorDialog\').close();await refresh();toast(\'Sponsor gelöscht\')}catch(e){toast(e.message)}};\n$(\'#printInvoice\').onclick=invoiceCurrent;$(\'#printReceipt\').onclick=receiptCurrent;\n$(\'#rolloverBtn\').onclick=async()=>{\n  closeSponsorTools();const from=state.year;\n  const to=Number(prompt(`Sponsoren von ${from} in welches Jahr übernehmen?`,from+1));\n  if(!Number.isInteger(to)||to<2000||to>2100||to===from)return;\n  try{\n    const target=await api(\'/api/fest/\'+to);\n    if(!target.saved){\n      if(confirm(`Bitte zuerst die Fest- und Sponsoring-Einstellungen für ${to} speichern. Jetzt öffnen?`))await switchYear(to,true);\n      return;\n    }\n    if(!confirm(`Sponsoren nach ${to} übernehmen? Die Beträge und Gegenleistungen werden aus den Paket-Einstellungen des Zieljahres übernommen. Zahlungen und erledigte Leistungen werden nicht übertragen.`))return;\n    const d=await api(\'/api/rollover\',{method:\'POST\',body:JSON.stringify({from_year:from,to_year:to,use_target_packages:true})});\n    toast(`${d.count} Sponsoren nach ${to} übernommen`);await loadBase();\n  }catch(e){toast(e.message)}\n};\n$(\'#settingsForm\').addEventListener(\'submit\',async e=>{e.preventDefault();const settings={organization:$(\'#setOrganization\').value,event_name:$(\'#setEventName\').value,address:$(\'#setAddress\').value,email:$(\'#setEmail\').value,phone:$(\'#setPhone\').value,iban:$(\'#setIban\').value,bic:$(\'#setBic\').value,bank:$(\'#setBank\').value,invoice_prefix:$(\'#setPrefix\').value,default_due_days:Number($(\'#setDueDays\').value||14),tax_note:$(\'#setTaxNote\').value,show_invoice_number:$(\'#setShowInvoiceNumber\').checked};try{await api(\'/api/settings\',{method:\'PUT\',body:JSON.stringify({settings})});state.settings={...state.settings,...settings};setView(state.view);toast(\'Einstellungen gespeichert\')}catch(e){toast(e.message)}});\n$(\'#passwordForm\').addEventListener(\'submit\',async e=>{e.preventDefault();try{await api(\'/api/change-password\',{method:\'POST\',body:JSON.stringify({current_password:$(\'#pwCurrent\').value,new_password:$(\'#pwNew\').value})});e.target.reset();toast(\'Passwort geändert\')}catch(err){toast(err.message)}});\nconst localDate=()=>new Date().toLocaleDateString(\'sv-SE\');\nconst actual=s=>Number(s.received_amount||0);\nconst missing=s=>Math.max(0,Number(s.amount||0)-actual(s));\nconst benefitLines=txt=>[...new Set((txt||\'\').split(\'\\n\').map(x=>x.trim()).filter(Boolean))];\nfunction checkedBenefits(){return $$(\'#benefitChecks input:checked\').map(i=>i.value)}\nfunction benefitProgress(s){const lines=benefitLines(s.benefits), done=lines.filter(x=>(s.completed_benefits||[]).includes(x));return lines.length?\'<span class="badge \'+(done.length===lines.length?\'ok\':\'\')+\'">\'+done.length+\'/\'+lines.length+\' erledigt</span>\':\'—\'}\nfunction renderBenefitChecks(done=[]){const lines=benefitLines($(\'#spBenefits\').value);$(\'#benefitChecks\').innerHTML=lines.length?lines.map(x=>`<label class="check-item"><input type="checkbox" value="${esc(x)}" ${done.includes(x)?\'checked\':\'\'}><span>${esc(x)}</span></label>`).join(\'\'):\'<p class="muted hint">Keine Werbeleistungen vereinbart.</p>\'}\n// Sponsor agreements: selection and fulfilment are independent.\nlet sponsorCurrentPackage=\'Bronze\', sponsorBenefitOptions=[];\nfunction initSponsorBenefits(selected,done=[]){\n  sponsorBenefitOptions=[...new Set([...(state.catalog||[]),...selected])];\n  $(\'#extraBenefitForm\').reset();\n  $(\'#spExtraBenefit\').setCustomValidity(\'\');\n  setSponsorBenefitSelection(selected,done);\n}\nfunction setSponsorBenefitSelection(selected,done=[]){\n  sponsorBenefitOptions=[...new Set([...sponsorBenefitOptions,...selected])];\n  const defaults=benefitLines(state.benefits[sponsorCurrentPackage]);\n  $(\'#spBenefitChoices\').innerHTML=sponsorBenefitOptions.length?sponsorBenefitOptions.map(item=>\n    `<label class="check-item"><input type="checkbox" value="${esc(item)}" ${selected.includes(item)?\'checked\':\'\'}><span>${esc(item)}${defaults.includes(item)?\'<small>Im Paket enthalten</small>\':\'\'}</span></label>`\n  ).join(\'\'):\'<p class="muted hint">Noch keine Leistungen hinterlegt.</p>\';\n  $(\'#spBenefits\').value=selected.join(\'\\n\');\n  renderBenefitChecks(done);\n}\n$(\'#spBenefitChoices\').addEventListener(\'change\',()=>{\n  const done=checkedBenefits();\n  $(\'#spBenefits\').value=$$(\'#spBenefitChoices input:checked\').map(i=>i.value).join(\'\\n\');\n  renderBenefitChecks(done);\n});\nfunction openExtraBenefit(){\n  if(sponsorSaving||!$(\'#sponsorDialog\').open||$(\'#extraBenefitDialog\').open)return;\n  const input=$(\'#spExtraBenefit\');\n  $(\'#extraBenefitForm\').reset();input.setCustomValidity(\'\');\n  $(\'#extraBenefitDialog\').showModal();input.focus();\n}\nfunction closeExtraBenefit(){\n  if($(\'#extraBenefitDialog\').open)$(\'#extraBenefitDialog\').close();\n}\nfunction addIndividualBenefit(ev){\n  ev.preventDefault();\n  if(!$(\'#sponsorDialog\').open||!$(\'#extraBenefitDialog\').open||sponsorSaving)return;\n  const input=$(\'#spExtraBenefit\'),item=input.value.trim();\n  if(!item||item.length>180||/[\\r\\n]/.test(item)){\n    input.setCustomValidity(\'Bitte eine einzelne Leistung mit höchstens 180 Zeichen eingeben.\');\n    input.reportValidity();return;\n  }\n  const existing=sponsorBenefitOptions.find(x=>x.toLowerCase()===item.toLowerCase())||item;\n  const chosen=benefitLines($(\'#spBenefits\').value);\n  if(!chosen.includes(existing))chosen.push(existing);\n  setSponsorBenefitSelection(chosen,checkedBenefits());\n  closeExtraBenefit();\n}\n$(\'#spAddBenefit\').onclick=openExtraBenefit;\n$(\'#closeExtraBenefit\').onclick=closeExtraBenefit;\n$(\'#cancelExtraBenefit\').onclick=closeExtraBenefit;\n$(\'#extraBenefitForm\').addEventListener(\'submit\',addIndividualBenefit);\n$(\'#spExtraBenefit\').addEventListener(\'input\',()=>$(\'#spExtraBenefit\').setCustomValidity(\'\'));\n$(\'#sponsorDialog\').addEventListener(\'close\',closeExtraBenefit);\n\n// Year-specific festival form. Editing the catalogue never changes saved sponsors.\nconst festFields={event_name:\'festName\',start_date:\'festStart\',end_date:\'festEnd\',start_time:\'festStartTime\',end_time:\'festEndTime\',venue:\'festVenue\',contact:\'festContact\',event_notes:\'festNotes\',sponsor_deadline:\'festDeadline\',payment_due:\'festPayment\',sponsoring_notes:\'festSponsorNotes\'};\nlet festDraft=null,festEditorYear=null,festDirty=false,festSaving=false,festCopyBusy=false;\nfunction festClone(value){return JSON.parse(JSON.stringify(value))}\nfunction fillFestival(){\n  if(!state.fest)return;\n  festDraft=festClone(state.fest);festEditorYear=state.year;festDirty=false;\n  $(\'#festivalYear\').textContent=\'Fest & Sponsoring \'+state.year;\n  $(\'#festivalSaved\').textContent=state.festSaved?\'Jahreseinstellungen gespeichert.\':\'Noch nicht gespeichert – Vorlage für \'+state.year+\'.\';\n  for(const [key,id] of Object.entries(festFields))$(\'#\'+id).value=festDraft[key]||\'\';\n  const years=state.years.filter(y=>y!==state.year).sort((a,b)=>b-a);\n  $(\'#festCopyYear\').innerHTML=years.length?years.map(y=>`<option value="${y}">${y}</option>`).join(\'\'):\'<option value="">Kein anderes Jahr vorhanden</option>\';\n  $(\'#festCopy\').disabled=!years.length;\n  $(\'#festNewBenefit\').value=\'\';\n  renderFestTemplates();\n}\nfunction markFestDirty(){\n  festDirty=true;\n  $(\'#festivalSaved\').textContent=\'Ungespeicherte Änderungen für \'+festEditorYear+\'.\';\n}\nfunction readFestPackages(){\n  if(!festDraft)return;\n  for(const [name,pkg] of Object.entries(festDraft.packages)){\n    const card=$(\'#festPackages [data-package="\'+name+\'"]\');\n    if(!card)continue;\n    pkg.amount=card.querySelector(\'.fest-price\').value;\n    pkg.benefits=[...card.querySelectorAll(\'input[type=checkbox]:checked\')].map(i=>i.value);\n  }\n}\nfunction renderFestTemplates(){\n  $(\'#festCatalog\').innerHTML=festDraft.catalog.length?festDraft.catalog.map((item,i)=>\n    `<div class="fest-catalog-row"><span>${esc(item)}</span><button type="button" class="fest-remove" data-remove-benefit="${i}" aria-label="Leistung entfernen: ${esc(item)}">×</button></div>`\n  ).join(\'\'):\'<p class="muted hint" style="padding:10px">Noch keine Leistungen angelegt.</p>\';\n  $(\'#festPackages\').innerHTML=Object.entries(festDraft.packages).map(([name,pkg])=>\n    `<section class="festival-package" data-package="${esc(name)}">\n      <h3>${esc(name)}</h3>\n      <label class="fest-price-label">Paketpreis (€)<input type="number" step="0.01" min="0" max="99999999.99" required class="fest-price" value="${esc(pkg.amount)}"></label>\n      <div class="checklist">${festDraft.catalog.length?festDraft.catalog.map(item=>`<label class="check-item"><input type="checkbox" value="${esc(item)}" ${pkg.benefits.includes(item)?\'checked\':\'\'}><span>${esc(item)}</span></label>`).join(\'\'):\'<p class="muted hint">Zuerst Werbeleistungen anlegen.</p>\'}</div>\n    </section>`\n  ).join(\'\');\n}\nfunction addFestBenefit(){\n  if(!festDraft)return;\n  const item=$(\'#festNewBenefit\').value.trim();\n  if(!item)return;\n  if(item.length>180||/[\\r\\n]/.test(item)){toast(\'Bitte eine einzelne Leistung mit höchstens 180 Zeichen eingeben.\');return}\n  if(festDraft.catalog.length>=100){toast(\'Maximal 100 Leistungen pro Jahr.\');return}\n  if(festDraft.catalog.some(x=>x.toLowerCase()===item.toLowerCase())){toast(\'Diese Leistung ist bereits vorhanden.\');return}\n  readFestPackages();festDraft.catalog.push(item);$(\'#festNewBenefit\').value=\'\';renderFestTemplates();markFestDirty();\n}\n$(\'#festAddBenefit\').onclick=addFestBenefit;\n$(\'#festNewBenefit\').addEventListener(\'keydown\',e=>{if(e.key===\'Enter\'){e.preventDefault();addFestBenefit()}});\n$(\'#festCatalog\').addEventListener(\'click\',e=>{\n  const button=e.target.closest(\'[data-remove-benefit]\');\n  if(!button||!festDraft)return;\n  const item=festDraft.catalog[Number(button.dataset.removeBenefit)];\n  if(!item||!confirm(\'Leistung aus der Jahresvorlage entfernen? Bestehende Sponsorvereinbarungen bleiben unverändert.\'))return;\n  readFestPackages();festDraft.catalog=festDraft.catalog.filter(x=>x!==item);\n  for(const pkg of Object.values(festDraft.packages))pkg.benefits=pkg.benefits.filter(x=>x!==item);\n  renderFestTemplates();markFestDirty();\n});\n$(\'#festivalForm\').addEventListener(\'change\',e=>{if(![\'festCopyYear\',\'festNewBenefit\'].includes(e.target.id))markFestDirty()});\n$(\'#festivalForm\').addEventListener(\'input\',e=>{if(![\'festCopyYear\',\'festNewBenefit\'].includes(e.target.id))markFestDirty()});\n$(\'#festCopy\').onclick=async()=>{\n  const year=Number($(\'#festCopyYear\').value);\n  if(!festDraft||festSaving||festCopyBusy||!year||year===state.year)return;\n  if(!confirm(\'Preise und Leistungsvorlagen aus \'+year+\' laden? Aktuelle Festtermine bleiben erhalten.\'))return;\n  const editorYear=festEditorYear;festCopyBusy=true;$(\'#festCopy\').disabled=true;\n  try{\n    const other=await api(\'/api/fest/\'+year);\n    if(editorYear!==festEditorYear)return;\n    festDraft.catalog=festClone(other.config.catalog);festDraft.packages=festClone(other.config.packages);\n    renderFestTemplates();markFestDirty();\n  }catch(e){toast(e.message)}finally{festCopyBusy=false;$(\'#festCopy\').disabled=!$(\'#festCopyYear\').value}\n};\n$(\'#festivalForm\').addEventListener(\'submit\',async e=>{\n  e.preventDefault();\n  if(!festDraft||festSaving||festCopyBusy||state.yearLoading||festEditorYear!==state.year)return;\n  for(const [key,id] of Object.entries(festFields))festDraft[key]=$(\'#\'+id).value;\n  readFestPackages();const year=festEditorYear;festSaving=true;$(\'#saveFestival\').disabled=true;\n  const form=$(\'#festivalForm\');form.classList.add(\'festival-saving\');form.inert=true;\n  try{\n    const result=await api(\'/api/fest/\'+year,{method:\'PUT\',body:JSON.stringify({config:festDraft})});\n    if(year!==state.year)return;\n    applyFest(result);\n    if(!state.years.includes(year))state.years.push(year);\n    fillFestival();toast(\'Jahreseinstellungen gespeichert\');\n  }catch(err){toast(err.message)}finally{festSaving=false;$(\'#saveFestival\').disabled=false;form.classList.remove(\'festival-saving\');form.inert=false}\n});\n\nfunction syncSponsorPayment(){const amount=Number($(\'#spAmount\').value),received=Number($(\'#spReceived\').value);$(\'#spPaid\').checked=amount>0 && received>=amount;$(\'#paidLabel\').textContent=$(\'#spPaid\').checked?\'Vollständig bezahlt\':received>0?\'Teilzahlung\':\'Offen\';if(received>0&&!$(\'#spPaymentDate\').value)$(\'#spPaymentDate\').value=localDate();if(received<=0)$(\'#spPaymentDate\').value=\'\'}\nfunction isOpen(d){return !d.cancelled && (d.kind===\'Geldspende\'?missing(d)>0:!d.received)}\nfunction isReceived(d){return !d.cancelled && (d.kind===\'Geldspende\'?actual(d)>0:d.received)}\nfunction donationStatus(d){if(d.cancelled)return [\'Storniert\',\'\'];if(d.kind===\'Sachspende\')return d.received?[\'Erhalten\',\'ok\']:[\'Zugesagt\',\'warn\'];return !isOpen(d)&&actual(d)>0?[\'Erhalten\',\'ok\']:actual(d)>0?[\'Teilzahlung\',\'warn\']:[\'Zugesagt\',\'warn\']}\nfunction donationTotals(){const active=state.donations.filter(d=>!d.cancelled);const cash=active.filter(d=>d.kind===\'Geldspende\');const items=active.filter(d=>d.kind===\'Sachspende\'&&d.received);return {received:cash.reduce((a,d)=>a+actual(d),0),open:cash.reduce((a,d)=>a+missing(d),0),count:cash.filter(isReceived).length,itemCount:items.length,itemValue:items.reduce((a,d)=>a+Number(d.amount),0)}}\nfunction renderFinance(d){const t=donationTotals();const benefits=state.sponsors.filter(s=>s.status===\'Zugesagt\').reduce((n,s)=>n+benefitLines(s.benefits).filter(x=>!(s.completed_benefits||[]).includes(x)).length,0);\n  $(\'#statTotal\').textContent=euro(d.paid+t.received);$(\'#heroSponsoring\').textContent=euro(d.paid);$(\'#heroDonations\').textContent=euro(t.received);$(\'#heroOpen\').textContent=euro(d.open+t.open);$(\'#statDonations\').textContent=euro(t.received);$(\'#statDonors\').textContent=t.count+\' erhaltene Geldspenden\';$(\'#statDonationOpen\').textContent=euro(t.open);$(\'#statInKind\').textContent=t.itemCount;$(\'#statInKindValue\').textContent=\'geschätzt \'+euro(t.itemValue)+\' · kein Geldeingang\';$(\'#statBenefits\').textContent=benefits;\n}\nfunction renderDonations(){const q=$(\'#donSearch\').value.toLowerCase().trim(),f=$(\'#donFilter\').value;\n const rows=state.donations.filter(d=>!q||[d.donor,d.contact,d.purpose,d.description].some(x=>String(x||\'\').toLowerCase().includes(q))).filter(d=>!f||f===d.kind||f===\'open\'&&isOpen(d)||f===\'thanks\'&&isReceived(d)&&!d.thanked||f===\'cancelled\'&&d.cancelled);\n $(\'#donationBody\').innerHTML=rows.length?rows.map(d=>{const [label,style]=donationStatus(d);return `<tr><td><b>${esc(d.donor||\'Anonym\')}</b><small>${esc(d.purpose||d.description||\'Allgemeine Unterstützung\')}</small></td><td>${esc(d.kind)}</td><td>${d.kind===\'Sachspende\'&&d.amount===0?\'—\':euro(d.amount)}</td><td><span class="badge ${style}">${label}</span><small>${d.kind===\'Geldspende\'?euro(d.received_amount):esc(d.donation_date||\'\')}</small></td><td>${d.thanked?\'Erledigt\':isReceived(d)?\'<span class="badge warn">Offen</span>\':\'—\'}</td><td><button class="secondary compact" onclick="editDonation(${d.id})">Öffnen</button></td></tr>`}).join(\'\'):\'<tr><td colspan="6" class="muted">Keine Spenden gefunden.</td></tr>\';\n}\nfunction taskRows(id,items,kind){$(\'#\'+id).innerHTML=items.length?items.map(x=>`<button class="recent-item task-row" onclick="${kind===\'sp\'?\'editSponsor\':\'editDonation\'}(${x.id})"><span><b>${esc(x.name)}</b><small>${esc(x.detail)}</small></span><span class="badge ${x.urgent?\'warn\':\'\'}">${esc(x.badge)}</span></button>`).join(\'\'):\'<p class="muted">Keine offenen Aufgaben.</p>\'}\nfunction renderTasks(){const today=localDate();\n const payments=state.sponsors.filter(s=>s.status===\'Zugesagt\'&&missing(s)>0).sort((a,b)=>(a.due_date||\'9999\').localeCompare(b.due_date||\'9999\')).map(s=>({id:s.id,name:s.company,detail:s.due_date?\'Fällig am \'+s.due_date:\'Kein Zahlungsziel\',badge:euro(missing(s)),urgent:s.due_date&&s.due_date<today}));\n taskRows(\'paymentTasks\',payments,\'sp\');\n taskRows(\'benefitTasks\',state.sponsors.filter(s=>s.status===\'Zugesagt\').map(s=>({id:s.id,name:s.company,left:benefitLines(s.benefits).filter(x=>!(s.completed_benefits||[]).includes(x))})).filter(s=>s.left.length).map(s=>({...s,detail:s.left.join(\' · \'),badge:s.left.length+\' offen\'})),\'sp\');\n taskRows(\'donationTasks\',state.donations.filter(isOpen).map(d=>({id:d.id,name:d.donor||\'Anonym\',detail:d.purpose||d.kind,badge:d.kind===\'Geldspende\'?euro(missing(d)):\'Übergabe offen\'})),\'don\');\n taskRows(\'thanksTasks\',state.donations.filter(d=>isReceived(d)&&!d.thanked).map(d=>({id:d.id,name:d.donor||\'Anonym\',detail:d.purpose||d.kind,badge:\'Dank offen\'})),\'don\');\n renderWorklist();\n}\n// The dialog buffers artwork changes until the sponsor form is saved.\nconst LOGO_MAX_BYTES=10*1024*1024;\nlet sponsorLogoOriginal=null,sponsorLogoRemove=false,sponsorSaving=false,sponsorLogoManual=false;\nfunction initSponsorLogo(s){\n  sponsorLogoOriginal=s?.logo_name?{id:s.id,name:s.logo_name}:null;\n  sponsorLogoRemove=false;\n  $(\'#spLogoFile\').value=\'\';\n  sponsorLogoManual=!!s?.logo_received;\n  $(\'#spLogoReceived\').checked=sponsorLogoManual;\n  updateLogoEditor();\n}\nfunction updateLogoEditor(){\n  const file=$(\'#spLogoFile\').files?.[0];\n  const stored=sponsorLogoOriginal&&!sponsorLogoRemove;\n  $(\'#spLogoStored\').classList.toggle(\'hidden\',!stored);\n  if(stored){\n    $(\'#spLogoDownload\').href=\'/api/sponsors/\'+Number(sponsorLogoOriginal.id)+\'/logo\';\n    $(\'#spLogoDownload\').textContent=sponsorLogoOriginal.name;\n  }else{\n    $(\'#spLogoDownload\').removeAttribute(\'href\');\n    $(\'#spLogoDownload\').textContent=\'\';\n  }\n  $(\'#spLogoPending\').classList.toggle(\'hidden\',!file);\n  $(\'#spLogoPendingName\').textContent=file?file.name+\' – wird beim Speichern hochgeladen\':\'\';\n  $(\'#spLogoReceived\').disabled=!!(stored||file);\n  $(\'#spLogoReceived\').checked=!!(stored||file||sponsorLogoManual);\n  $(\'#spLogoInfo\').textContent=sponsorLogoRemove&&!file?\'Gespeicherte Datei wird beim Speichern entfernt.\':\'PNG, JPG, WebP, PDF, SVG, EPS oder AI · maximal 10 MB. Speichern übernimmt die Datei.\';\n}\n$(\'#spLogoReceived\').addEventListener(\'change\',()=>{sponsorLogoManual=$(\'#spLogoReceived\').checked});\n$(\'#spLogoFile\').addEventListener(\'change\',()=>{\n  const file=$(\'#spLogoFile\').files?.[0];\n  if(file&&(file.size===0||file.size>LOGO_MAX_BYTES||!/\\.(png|jpe?g|webp|pdf|svg|eps|ai)$/i.test(file.name))){\n    $(\'#spLogoFile\').value=\'\';toast(\'Bitte ein unterstütztes Logo mit maximal 10 MB auswählen.\');\n  }\n  updateLogoEditor();\n});\n$(\'#spLogoClear\').onclick=()=>{\n  $(\'#spLogoFile\').value=\'\';\n  updateLogoEditor();\n};\n$(\'#spLogoRemove\').onclick=()=>{\n  if(!confirm(\'Logodatei beim Speichern entfernen?\'))return;\n  sponsorLogoRemove=true;sponsorLogoManual=false;\n  updateLogoEditor();\n};\n\n// Worklist: derived directly from the actual agreements, including historical extras.\n// All non-cancelled sponsors of the selected year remain visible unless a filter is used.\nlet worklistYear=null;\nconst pendingWork=new Set();\nfunction workKey(year,id){return year+\':\'+id}\nfunction worklistItems(benefit,confirmedOnly=false){\n  if(!benefit)return [];\n  return state.sponsors.filter(s=>s.status!==\'Abgesagt\'&&(!confirmedOnly||s.status===\'Zugesagt\')&&benefitLines(s.benefits).includes(benefit))\n    .sort((a,b)=>a.company.localeCompare(b.company,\'de-AT\',{sensitivity:\'base\'}));\n}\nfunction renderWorklist(){\n  const select=$(\'#workBenefit\');\n  const sameYear=worklistYear===state.year;\n  const prior=sameYear?select.value:\'\';\n  worklistYear=state.year;\n  const benefits=[...new Set([...(state.catalog||[]),...state.sponsors.flatMap(s=>benefitLines(s.benefits))])];\n  select.innerHTML=\'<option value="">Leistung auswählen …</option>\'+benefits.map(b=>`<option value="${esc(b)}">${esc(b)}</option>`).join(\'\');\n  if(benefits.includes(prior))select.value=prior;\n  drawWorklist();\n}\nfunction drawWorklist(){\n  const benefit=$(\'#workBenefit\').value;\n  const rows=worklistItems(benefit,$(\'#workOnlyConfirmed\').checked);\n  const completed=rows.filter(s=>(s.completed_benefits||[]).includes(benefit)).length;\n  $(\'#workProgress\').classList.toggle(\'hidden\',!benefit);\n  $(\'#workCount\').textContent=completed+\' von \'+rows.length+\' erledigt\';\n  $(\'#workMissingLogos\').textContent=rows.filter(s=>!s.logo_received).length+\' ohne Logo\';\n  $(\'#workBar\').style.width=(rows.length?Math.round(completed*100/rows.length):0)+\'%\';\n  const visible=$(\'#workOnlyOpen\').checked?rows.filter(s=>!(s.completed_benefits||[]).includes(benefit)):rows;\n  $(\'#workRows\').innerHTML=visible.length?visible.map(s=>{\n    const checked=(s.completed_benefits||[]).includes(benefit);\n    const busy=pendingWork.has(workKey(state.year,s.id));\n    return `<div class="work-row ${checked?\'done\':\'\'}">\n      <label class="work-sponsor"><input type="checkbox" data-work-id="${Number(s.id)}" ${checked?\'checked\':\'\'} ${busy?\'disabled\':\'\'} aria-label="${esc(s.company)} – ${esc(benefit)} erledigt">\n        <span><b>${esc(s.company)}</b><small>${esc(s.package)} · ${esc(s.status)}</small></span></label>\n      <div class="work-row-end"><span class="logo-label ${s.logo_received?\'ok\':\'missing\'}">${s.logo_received?\'✓ Logo vorhanden\':\'Logo fehlt\'}</span>${s.logo_name?`<a class="logo-download" href="/api/sponsors/${Number(s.id)}/logo" download>Logo laden</a>`:\'\'}</div>\n    </div>`;\n  }).join(\'\'):\'<p class="muted work-empty">\'+(!benefit?\'Bitte zuerst eine Werbeleistung auswählen.\':rows.length&&$(\'#workOnlyOpen\').checked?\'Alle angezeigten Leistungen sind erledigt.\':\'Keine Sponsoren mit dieser Leistung.\')+\'</p>\';\n}\n$(\'#workBenefit\').addEventListener(\'change\',drawWorklist);\n$(\'#workOnlyConfirmed\').addEventListener(\'change\',drawWorklist);\n$(\'#workOnlyOpen\').addEventListener(\'change\',drawWorklist);\n$(\'#workRows\').addEventListener(\'change\',async e=>{\n  const input=e.target.closest(\'input[data-work-id]\');\n  if(!input||state.yearLoading)return;\n  const id=Number(input.dataset.workId),year=state.year,benefit=$(\'#workBenefit\').value,completed=input.checked;\n  const key=workKey(year,id);\n  if(pendingWork.has(key))return;\n  pendingWork.add(key);input.disabled=true;\n  try{\n    const result=await api(\'/api/sponsors/\'+id+\'/benefit-completion\',{method:\'PUT\',body:JSON.stringify({year,benefit,completed})});\n    if(state.year===year){\n      const s=state.sponsors.find(x=>x.id===id);\n      if(s)s.completed_benefits=result.completed_benefits;\n      renderSponsors();\n      if(state.dashboard)renderFinance(state.dashboard);\n      renderTasks();\n    }\n  }catch(err){\n    toast(err.message);\n    // Refresh on a concurrent agreement edit, so the checklist is never stale.\n    if(state.year===year){try{await refresh()}catch{}}\n  }finally{\n    pendingWork.delete(key);\n    if(state.year===year)drawWorklist();\n  }\n});\n\nfunction updateDonationKind(){const item=$(\'#donKind\').value===\'Sachspende\';$(\'#donAmountLabel\').textContent=item?\'Geschätzter Wert (€ · optional)\':\'Zugesagter Betrag (€)\';$(\'#donReceivedField\').classList.toggle(\'hidden\',item);$(\'#donItemReceivedField\').classList.toggle(\'hidden\',!item);$(\'#donReceived\').disabled=item;$(\'#donMethodField\').classList.toggle(\'hidden\',item);$(\'#donDescription\').required=item}\nfunction openDonation(d=null){if(state.yearLoading||!state.fest)return;$(\'#donationForm\').reset();$(\'#donTitle\').textContent=d?\'Spende bearbeiten\':\'Spende erfassen\';$(\'#donId\').value=d?.id||\'\';$(\'#donDonor\').value=d?.donor||\'\';$(\'#donContact\').value=d?.contact||\'\';$(\'#donAddress\').value=d?.address||\'\';$(\'#donKind\').value=d?.kind||\'Geldspende\';$(\'#donPurpose\').value=d?.purpose||\'\';$(\'#donAmount\').value=d?.amount??0;$(\'#donReceived\').value=d?.received_amount??0;$(\'#donItemReceived\').checked=!!d?.received;$(\'#donDate\').value=d?.donation_date||\'\';$(\'#donMethod\').value=d?.method||\'\';$(\'#donDescription\').value=d?.description||\'\';$(\'#donThanked\').checked=!!d?.thanked;$(\'#donCancelled\').checked=!!d?.cancelled;$(\'#donNotes\').value=d?.notes||\'\';$(\'#donDocs\').classList.toggle(\'hidden\',!d||!isReceived(d));updateDonationKind();$(\'#donationDialog\').showModal()}\nwindow.editDonation=id=>{const d=state.donations.find(x=>x.id===id);if(d)openDonation(d)};\nasync function saveDonation(e){e.preventDefault();const id=$(\'#donId\').value, data={year:state.year,donor:$(\'#donDonor\').value.trim(),contact:$(\'#donContact\').value,address:$(\'#donAddress\').value,kind:$(\'#donKind\').value,purpose:$(\'#donPurpose\').value,amount:$(\'#donAmount\').value,received_amount:$(\'#donReceived\').value,received:$(\'#donItemReceived\').checked,donation_date:$(\'#donDate\').value,method:$(\'#donMethod\').value,description:$(\'#donDescription\').value,thanked:$(\'#donThanked\').checked,cancelled:$(\'#donCancelled\').checked,notes:$(\'#donNotes\').value};\n try{await api(id?\'/api/donations/\'+id:\'/api/donations\',{method:id?\'PUT\':\'POST\',body:JSON.stringify(data)});$(\'#donationDialog\').close();await refresh();toast(\'Spende gespeichert\')}catch(err){toast(err.message)}\n}\nfunction printDonation(d){if(!isReceived(d))return toast(\'Es wurde noch kein Eingang gespeichert.\');const st=state.settings;if(!st.address)return toast(\'Bitte Organisationsadresse in den Einstellungen ergänzen.\');const w=window.open(\'\',\'_blank\');if(!w)return toast(\'Pop-up wurde blockiert.\');const detail=d.kind===\'Geldspende\'?euro(actual(d)):esc(d.description);w.document.write(`<!doctype html><html lang="de"><head><meta charset="utf-8"><title>Empfangsbestätigung – Spende ${d.id}</title><style>body{font:16px/1.6 Arial,sans-serif;margin:55px;max-width:760px;color:#262626}.head{padding-bottom:18px;border-bottom:3px solid #a71d2a}h1{margin-top:50px}.amount{font-size:25px;font-weight:bold;border:1px solid #ddd;padding:16px}@media print{body{margin:15mm}}</style></head><body><div class="head"><b>${esc(st.organization)}</b><br>${esc(st.address).replace(/\\n/g,\'<br>\')}<br>${esc(st.email)}</div><p>${esc(d.donor||\'Anonymer Spender\')}<br>${esc(d.address).replace(/\\n/g,\'<br>\')}</p><h1>Empfangsbestätigung</h1><p>Spende Nr. ${d.id} · Bezugsjahr ${d.year}</p><p>Wir bestätigen den Empfang folgender ${esc(d.kind)}${d.donation_date?\' (letzter Eingang: \'+esc(d.donation_date)+\')\':\'\'}:</p><p class="amount">${detail}</p>${d.purpose?\'<p>Verwendungszweck: \'+esc(d.purpose)+\'</p>\':\'\'}<p>Vielen Dank für Ihre Unterstützung!</p><p>Diese Bestätigung dokumentiert den Empfang. Sie ersetzt keine amtliche oder steuerliche Spendenbestätigung.</p><p>${esc(st.organization)}</p><script>window.onload=()=>window.print()<\\/script></body></html>`);w.document.close()}\n$(\'#donSearch\').oninput=renderDonations;$(\'#donFilter\').onchange=renderDonations;$(\'#donKind\').onchange=updateDonationKind;$(\'#addDonation\').onclick=()=>openDonation();$(\'#addDonationTop\').onclick=()=>openDonation();$(\'#closeDon\').onclick=$(\'#donCancel\').onclick=()=>$(\'#donationDialog\').close();$(\'#donationForm\').onsubmit=saveDonation;$(\'#donExport\').onclick=()=>location.href=\'/api/donations.csv?year=\'+state.year;$(\'#donReceipt\').onclick=()=>{const d=state.donations.find(x=>x.id===$(\'#donId\').value*1);if(d)printDonation(d)};\n$(\'#newYear\').onclick=()=>{const n=Number(prompt(\'Jahr auswählen\',state.year+1));if(!Number.isInteger(n)||n<2000||n>2100)return;switchYear(n,true)};\n\n$(\'#printAnnual\').onclick=()=>{const d=state.dashboard;if(!d)return;const t=donationTotals();const w=window.open(\'\',\'_blank\');if(!w)return toast(\'Pop-up wurde blockiert.\');const rows=[[\'Sponsoring zugesagt\',euro(d.pledged)],[\'Sponsoring eingegangen\',euro(d.paid)],[\'Sponsoring offen\',euro(d.open)],[\'Geldspenden eingegangen\',euro(t.received)],[\'Geldspenden offen\',euro(t.open)],[\'Gesamter Geldeingang\',euro(d.paid+t.received)],[\'Sachspenden erhalten\',String(t.itemCount)],[\'Geschätzter Sachspendenwert (kein Geldeingang)\',euro(t.itemValue)]];w.document.write(\'<!doctype html><html lang="de"><head><meta charset="utf-8"><title>Jahresübersicht \'+state.year+\'</title><style>body{font:16px/1.5 Arial,sans-serif;margin:50px;color:#242830}h1{border-bottom:3px solid #a71d2a;padding-bottom:18px}table{width:100%;border-collapse:collapse}td{padding:10px;border-bottom:1px solid #ddd}td:last-child{text-align:right;font-weight:bold}</style></head><body><p>\'+esc(state.settings.organization)+\'</p><h1>Jahresübersicht \'+state.year+\'</h1><p>Zuordnung nach Bezugsjahr der Einträge; Sachspenden getrennt von Geld.</p><table>\'+rows.map(r=>\'<tr><td>\'+esc(r[0])+\'</td><td>\'+esc(r[1])+\'</td></tr>\').join(\'\')+\'</table><p>Interne Auswertung – keine Buchhaltung.</p><script>window.onload=()=>window.print()<\\/script></body></html>\');w.document.close()};\n\nconst updateCommand=\'repo="$HOME/ffndf-main-repo"; if [ -d "$repo/.git" ]; then git -C "$repo" pull --ff-only origin main; else git clone --single-branch --branch main https://github.com/kaindlniklas-design/ffndf.git "$repo"; fi && bash "$repo/install.sh"\';\nlet updateBusy=false,updateTarget=\'\',updatePoll=null,updatePolling=false,updatePollStarted=0;\nconst updatePhases=[\'queued\',\'preparing\',\'applying\',\'restarting\'];\nasync function loadSystem(check=false){\n if(updateBusy)return;\n updateBusy=true;$(\'#checkUpdate\').disabled=true;\n $(\'#updateStatus\').textContent=check?\'Suche auf GitHub …\':\'Versionsstand wird geladen …\';\n $(\'#updateAdmin\').classList.toggle(\'hidden\',state.user?.role!==\'admin\');\n $(\'#installCommand\').value=updateCommand;\n try{\n   const data=await api(\'/api/system\'+(check?\'?check=1\':\'\'));\n   $(\'#installedVersion\').textContent=data.installed;\n   $(\'#remoteVersion\').textContent=data.latest||\'—\';\n   $(\'#updateStatus\').textContent=data.check_error||(data.update_available===true?\'Eine neue Version ist verfügbar.\':data.update_available===false?\'Deine Version ist aktuell.\':\'Tippe auf „Updates suchen“, um GitHub zu prüfen.\');\n   $(\'#manualUpdate\').open=!data.update_install_enabled;\n   const job=data.update_job||{};\n   $(\'#updateJob\').textContent=job.message||\'\';\n   const active=updatePhases.includes(job.phase);\n   $(\'#installUpdate\').classList.toggle(\'hidden\',!(state.user?.role===\'admin\'&&data.update_install_enabled&&data.update_available&&!active));\n   if(data.update_available&&!active)updateTarget=data.latest;\n   if(active&&!updatePolling){updateTarget=job.version;startUpdatePoll()}\n   $(\'#updateHistory\').innerHTML=(data.history||[]).map(h=>`<div class="update-history-entry"><b>Version ${esc(h.version)}</b><small>${esc(h.date)}</small>${h.version===data.installed?\'<span class="badge ok">Installiert</span>\':\'\'}<ul>${h.changes.map(c=>\'<li>\'+esc(c)+\'</li>\').join(\'\')}</ul></div>`).join(\'\') || \'<p class="muted">Noch keine Versionshistorie verfügbar.</p>\';\n }catch(e){$(\'#updateStatus\').textContent=e.message}\n finally{updateBusy=false;$(\'#checkUpdate\').disabled=false}\n}\n$(\'#checkUpdate\').onclick=()=>loadSystem(true);\nfunction startUpdatePoll(){\n if(updatePolling)return;updatePolling=true;updatePollStarted=Date.now();\n $(\'#installUpdate\').classList.add(\'hidden\');\n const poll=async()=>{\n  if(!updatePolling)return;\n  try{\n   const d=await api(\'/api/system\'),job=d.update_job||{};\n   $(\'#updateJob\').textContent=job.message||\'Update wird vorbereitet …\';\n   if(d.installed===updateTarget&&job.phase===\'success\'){updatePolling=false;location.reload();return}\n   if([\'error\',\'rolled_back\'].includes(job.phase)){updatePolling=false;await loadSystem(true);return}\n  }catch(e){$(\'#updateJob\').textContent=\'Verbindung wird wiederhergestellt …\'}\n  if(Date.now()-updatePollStarted>600000){updatePolling=false;$(\'#updateJob\').textContent=\'Das Update benötigt länger. Bitte später erneut prüfen.\';return}\n  updatePoll=setTimeout(poll,2500);\n };\n poll();\n}\n$(\'#installUpdate\').onclick=async()=>{\n if(!updateTarget||updatePolling||!confirm(\'Version \'+updateTarget+\' installieren? FFNDf wird kurz neu gestartet.\'))return;\n $(\'#installUpdate\').disabled=true;\n try{await api(\'/api/system/install\',{method:\'POST\',body:JSON.stringify({version:updateTarget})});startUpdatePoll()}\n catch(e){$(\'#updateJob\').textContent=e.message}\n finally{$(\'#installUpdate\').disabled=false}\n};\n$(\'#copyUpdate\').onclick=async()=>{try{await navigator.clipboard.writeText(updateCommand);toast(\'Installationsbefehl kopiert. In Termius einfügen.\')}catch{const e=$(\'#installCommand\');e.focus();e.select();toast(\'Befehl markieren und kopieren.\')}};\n\n// Private invoice settings; a template import is a draft until the admin presses Save.\nconst invoiceLayoutFields={commander_title:\'invTitle\',commander_name:\'invCommander\',commander_phone:\'invCommanderPhone\',commander_email:\'invCommanderEmail\',editor_name:\'invEditor\',place:\'invPlace\',website:\'invWebsite\',account_holder:\'invHolder\',payment_reference:\'invReference\'};\nconst invoiceOrgFields={organization:\'invOrg\',address:\'invAddress\',email:\'invEmail\',phone:\'invPhone\',iban:\'invIban\',bic:\'invBic\'};\nconst INV_IMAGE_LIMIT=300*1024;\nlet invoiceLayoutDraft=null,invoiceLayoutOwner=null,invoiceLayoutBusy=false,invoiceDraftDirty=false;\nfunction validInvoiceImage(value){\n  return typeof value===\'string\'&&(!value||/^data:image\\/(jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(value)&&value.length<Math.ceil(INV_IMAGE_LIMIT/3)*4+40);\n}\nfunction refreshInvoiceImages(){\n  for(const [key,id] of [[\'logo\',\'invLogoPreview\'],[\'signature\',\'invSignaturePreview\']]){\n    const img=$(\'#\'+id),value=invoiceLayoutDraft?.layout?.[key]||\'\';\n    const visible=!!value&&validInvoiceImage(value);\n    img.classList.toggle(\'hidden\',!visible);\n    if(visible)img.src=value;else img.removeAttribute(\'src\');\n  }\n  const pdfActive=!!invoiceLayoutDraft?.layout?.background_pdf;\n  $(\'#invoicePdfInfo\').classList.toggle(\'hidden\',!pdfActive);\n  for(const id of [\'invTitle\',\'invCommander\',\'invCommanderPhone\',\'invCommanderEmail\',\'invEditor\',\'invWebsite\',\'invLogoFile\',\'invLogoRemove\',\'invSignatureFile\',\'invSignatureRemove\'])$(\'#\'+id).disabled=pdfActive;\n  $(\'#invUseSignature\').disabled=pdfActive||!invoiceLayoutDraft?.layout?.signature;\n  if(pdfActive)$(\'#invUseSignature\').checked=!!invoiceLayoutDraft?.layout?.use_signature;\n  else if($(\'#invUseSignature\').disabled)$(\'#invUseSignature\').checked=false;\n}\nfunction fillInvoiceLayout(d){\n  invoiceLayoutDraft=d;\n  for(const [key,id] of Object.entries(invoiceLayoutFields))$(\'#\'+id).value=d.layout[key]||\'\';\n  for(const [key,id] of Object.entries(invoiceOrgFields))$(\'#\'+id).value=d.organization[key]||\'\';\n  $(\'#invUseSignature\').checked=!!d.layout.use_signature;\n  refreshInvoiceImages();\n}\nasync function loadInvoiceLayout(){\n  const allowed=state.user?.role===\'admin\';\n  $(\'#invoiceLayoutCard\').classList.toggle(\'hidden\',!allowed);\n  if(!allowed||invoiceLayoutBusy)return;\n  if(invoiceLayoutOwner===state.user.id&&invoiceLayoutDraft&&invoiceDraftDirty)return;\n  invoiceLayoutBusy=true;\n  const owner=state.user.id;\n  $(\'#invoiceLayoutForm\').inert=true;\n  try{\n    const d=await api(\'/api/invoice-layout\');\n    if(state.user?.id!==owner)return;\n    invoiceLayoutOwner=owner;fillInvoiceLayout(d);invoiceDraftDirty=false;\n  }catch(e){toast(e.message)}\n  finally{invoiceLayoutBusy=false;$(\'#invoiceLayoutForm\').inert=false}\n}\nfunction normalizeImportedInvoice(raw){\n  if(raw?.format!==\'FFNDF_INVOICE_LAYOUT_V1\'||!raw.layout||!raw.organization)throw new Error(\'Das ist keine FFNDf-Rechnungsvorlage.\');\n  const d={layout:{},organization:{}};\n  for(const key of Object.keys(invoiceLayoutFields)){if(typeof raw.layout[key]!==\'string\'||raw.layout[key].length>500)throw new Error(\'Ungültige Rechnungsvorlage.\');d.layout[key]=raw.layout[key]}\n  for(const key of Object.keys(invoiceOrgFields)){if(typeof raw.organization[key]!==\'string\'||raw.organization[key].length>1000)throw new Error(\'Ungültige Absenderangaben.\');d.organization[key]=raw.organization[key]}\n  for(const key of [\'logo\',\'signature\']){const value=raw.layout[key]||\'\';if(!validInvoiceImage(value))throw new Error(\'Ungültige Logodatei oder Unterschrift.\');d.layout[key]=value}\n  d.layout.use_signature=raw.layout.use_signature===true&&!!d.layout.signature;\n  d.layout.background_pdf=\'\';\n  return d;\n}\n$(\'#invoiceImport\').addEventListener(\'change\',async e=>{\n  const file=e.target.files?.[0];if(!file)return;\n  try{\n    if(file.size>1024*1024)throw new Error(\'Die Vorlagendatei ist zu groß.\');\n    let d;\n    if(/\\.pdf$/i.test(file.name)||file.type===\'application/pdf\'){\n      const value=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onerror=()=>reject(new Error(\'PDF konnte nicht gelesen werden.\'));reader.onload=()=>resolve(String(reader.result||\'\').replace(/^data:[^;]*;base64,/,\'data:application/pdf;base64,\'));reader.readAsDataURL(file)});\n      d=await api(\'/api/invoice-layout/preview-pdf\',{method:\'POST\',body:JSON.stringify({background_pdf:value})});\n    }else{\n      d=normalizeImportedInvoice(JSON.parse(await file.text()));\n    }\n    fillInvoiceLayout(d);invoiceDraftDirty=true;toast(\'Vorlage geladen. Bitte Bankdaten prüfen und speichern.\');\n  }catch(err){toast(err.message)}\n  finally{e.target.value=\'\'}\n});\n$(\'#invPdfRemove\').onclick=()=>{if(invoiceLayoutDraft&&confirm(\'PDF-Briefvorlage entfernen und zum flexiblen Layout zurückkehren?\')){invoiceLayoutDraft.layout.background_pdf=\'\';invoiceDraftDirty=true;refreshInvoiceImages()}};\nfunction imageFileData(file){\n  return new Promise((resolve,reject)=>{\n    if(!file||file.size>INV_IMAGE_LIMIT||file.size===0||!(/\\.(jpe?g|png)$/i.test(file.name))){reject(new Error(\'Bitte eine JPG- oder PNG-Datei mit maximal 300 KB auswählen.\'));return}\n    const reader=new FileReader();\n    reader.onerror=()=>reject(new Error(\'Bild konnte nicht gelesen werden.\'));\n    reader.onload=()=>{\n      let value=String(reader.result||\'\');\n      if(/^data:application\\/octet-stream;base64,/.test(value)||/^data:;base64,/.test(value))value=value.replace(/^data:[^;]*;base64,/,/\\.png$/i.test(file.name)?\'data:image/png;base64,\':\'data:image/jpeg;base64,\');\n      if(!validInvoiceImage(value)){reject(new Error(\'Ungültiges Bild.\'));return}resolve(value);\n    };\n    reader.readAsDataURL(file);\n  });\n}\nfor(const [key,id] of [[\'logo\',\'invLogoFile\'],[\'signature\',\'invSignatureFile\']]){\n  $(\'#\'+id).addEventListener(\'change\',async e=>{\n    if(!invoiceLayoutDraft||!e.target.files?.[0])return;\n    try{invoiceLayoutDraft.layout[key]=await imageFileData(e.target.files[0]);invoiceDraftDirty=true;refreshInvoiceImages()}\n    catch(err){toast(err.message)}\n    finally{e.target.value=\'\'}\n  });\n}\n$(\'#invLogoRemove\').onclick=()=>{if(invoiceLayoutDraft){invoiceLayoutDraft.layout.logo=\'\';invoiceDraftDirty=true;refreshInvoiceImages()}};\n$(\'#invSignatureRemove\').onclick=()=>{if(invoiceLayoutDraft&&confirm(\'Unterschriftsgrafik aus der Vorlage entfernen?\')){invoiceLayoutDraft.layout.signature=\'\';invoiceLayoutDraft.layout.use_signature=false;invoiceDraftDirty=true;refreshInvoiceImages()}};\n$(\'#invoiceLayoutForm\').addEventListener(\'input\',()=>{invoiceDraftDirty=true});\n$(\'#invoiceLayoutForm\').addEventListener(\'submit\',async e=>{\n  e.preventDefault();\n  if(invoiceLayoutBusy||!invoiceLayoutDraft)return;\n  const draft=invoiceLayoutDraft;\n  for(const [key,id] of Object.entries(invoiceLayoutFields))draft.layout[key]=$(\'#\'+id).value;\n  for(const [key,id] of Object.entries(invoiceOrgFields))draft.organization[key]=$(\'#\'+id).value;\n  draft.layout.use_signature=!!draft.layout.signature&&$(\'#invUseSignature\').checked;\n  invoiceLayoutBusy=true;$(\'#invSave\').disabled=true;$(\'#invoiceLayoutForm\').inert=true;\n  try{\n    const d=await api(\'/api/invoice-layout\',{method:\'PUT\',body:JSON.stringify(draft)});\n    fillInvoiceLayout(d);invoiceDraftDirty=false;Object.assign(state.settings,d.organization);fillSettings();toast(\'Rechnungsvorlage gespeichert\');\n  }catch(err){toast(err.message)}\n  finally{invoiceLayoutBusy=false;$(\'#invSave\').disabled=false;$(\'#invoiceLayoutForm\').inert=false}\n});\n\nboot();\n\nlet mailSending=false,mailDraftLoading=false,mailInvoiceBase=\'\';\nconst mailFields={host:\'smtpHost\',port:\'smtpPort\',security:\'smtpSecurity\',username:\'smtpUsername\',sender:\'smtpSender\',sender_name:\'smtpSenderName\',signature:\'smtpSignature\'};\nasync function loadMailSettings(){\n const allowed=state.user?.role===\'admin\';$(\'#mailSettingsCard\').classList.toggle(\'hidden\',!allowed);if(!allowed)return;\n try{const d=await api(\'/api/mail/settings\');for(const [key,id] of Object.entries(mailFields))$(\'#\'+id).value=d.settings[key]??\'\';$(\'#smtpPassword\').value=\'\';$(\'#smtpClear\').checked=false;$(\'#smtpStatus\').textContent=d.configured?\'SMTP-Daten hinterlegt.\':\'E-Mail-Versand noch nicht eingerichtet.\'}\n catch(e){$(\'#smtpStatus\').textContent=e.message}\n}\n$(\'#mailSettingsForm\').addEventListener(\'submit\',async e=>{\n e.preventDefault();const btn=$(\'#smtpSave\');if(btn.disabled)return;btn.disabled=true;\n try{const d={};for(const [key,id] of Object.entries(mailFields))d[key]=$(\'#\'+id).value;d.password=$(\'#smtpPassword\').value;d.clear_password=$(\'#smtpClear\').checked;await api(\'/api/mail/settings\',{method:\'PUT\',body:JSON.stringify(d)});await loadMailSettings();toast(\'E-Mail-Einstellungen gespeichert.\')}\n catch(err){$(\'#smtpStatus\').textContent=err.message}finally{btn.disabled=false}\n});\n$(\'#invoiceMailOpen\').onclick=async()=>{\n if(mailDraftLoading||!invoicePreviewBase)return;\n mailDraftLoading=true;$(\'#invoiceMailOpen\').disabled=true;\n try{\n  const base=invoicePreviewBase;\n  const {draft}=await api(base+\'-mail\');\n  if(!$(\'#invoicePreviewDialog\').open||invoicePreviewBase!==base)return;\n  mailInvoiceBase=base;$(\'#mailTo\').value=draft.recipient;$(\'#mailSubject\').value=draft.subject;$(\'#mailBody\').value=draft.body;\n  $(\'#mailAttachment\').textContent=draft.filename;$(\'#mailFrom\').textContent=draft.sender?\'Von: \'+draft.sender:\'Absender noch nicht eingerichtet\';\n  $(\'#mailStatus\').textContent=draft.configured?\'Bitte Empfänger, Text und Rechnung vor dem Senden prüfen.\':\'Bitte zuerst unter Einstellungen → E-Mail-Versand die SMTP-Daten hinterlegen.\';\n  $(\'#mailSend\').disabled=!draft.configured;$(\'#invoiceMailDialog\').showModal();\n }catch(e){toast(e.message)}finally{mailDraftLoading=false;$(\'#invoiceMailOpen\').disabled=false}\n};\nfunction closeInvoiceMail(){if(!mailSending)$(\'#invoiceMailDialog\').close()}\n$(\'#mailClose\').onclick=closeInvoiceMail;$(\'#mailCancel\').onclick=closeInvoiceMail;\n$(\'#invoiceMailDialog\').addEventListener(\'cancel\',e=>{if(mailSending)e.preventDefault()});\n$(\'#invoiceMailForm\').addEventListener(\'submit\',async e=>{\n e.preventDefault();if(mailSending||$(\'#mailSend\').disabled||!mailInvoiceBase)return;\n const recipient=$(\'#mailTo\').value.trim();if(!confirm(\'Rechnung jetzt an \'+recipient+\' senden?\'))return;\n mailSending=true;$(\'#mailSend\').disabled=true;$(\'#mailStatus\').textContent=\'E-Mail wird versendet …\';\n try{await api(mailInvoiceBase+\'-mail\',{method:\'POST\',body:JSON.stringify({recipient,subject:$(\'#mailSubject\').value,body:$(\'#mailBody\').value})});$(\'#mailStatus\').textContent=\'E-Mail wurde vom Mailserver angenommen.\'}\n catch(err){$(\'#mailStatus\').textContent=err.message;$(\'#mailSend\').disabled=false}\n finally{mailSending=false}\n});\n'
 MANIFEST_JSON = '{\n  "name": "FF Niederndorf Sponsoring",\n  "short_name": "FF Sponsoring",\n  "start_url": "/",\n  "display": "standalone",\n  "background_color": "#f5f1eb",\n  "theme_color": "#a71d2a",\n  "description": "Sponsorenverwaltung für das jährliche Feuerwehrfest der Feuerwehr Niederndorf"\n}\n'
+
+STYLES_CSS += '\n/* FFNDf mobile fix 2.0.1 */\nhtml,body{width:100%;min-width:0;max-width:100%;overflow-x:hidden}\n.app{width:100%;grid-template-columns:250px minmax(0,1fr)}\n.main,.view,.topbar,.topbar>*,.card,.grid2,.settings-grid,.stats,.row2,.form-grid,.finance-hero,.hero-breakdown,.hero-breakdown>*,.finance-hero>*,.section-head>*,.recent-item>*{min-width:0;max-width:100%}\n.stats{grid-template-columns:repeat(4,minmax(0,1fr))}\n.card,.recent-item,.section-head,.finance-hero{overflow-wrap:anywhere}\n.table-wrap{width:100%;max-width:100%;min-width:0;overflow-x:auto;-webkit-overflow-scrolling:touch}\nlabel{min-width:0;max-width:100%}\ninput:not([type=checkbox]),textarea,select{min-width:0;max-width:100%}\n@media(min-width:981px){.grid2{grid-template-columns:minmax(0,1fr) minmax(0,1.15fr)}.settings-grid,.form-grid,.row2{grid-template-columns:repeat(2,minmax(0,1fr))}}\n@media(max-width:980px){\n.app,.grid2,.settings-grid{grid-template-columns:minmax(0,1fr)}\n.stats{grid-template-columns:repeat(2,minmax(0,1fr))}\n.mobile-nav{min-width:0;max-width:100%}\n.finance-hero>div:first-child{min-width:0}\n}\n@media(max-width:620px){\n.topbar{grid-template-columns:minmax(0,1fr);gap:12px}\n.topbar h1{font-size:clamp(22px,6vw,27px);overflow-wrap:anywhere}\n.top-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;gap:8px}\n.top-actions>*{width:100%;min-width:0!important;max-width:100%;white-space:normal!important;padding:10px 7px;min-height:44px}\n.mobile-nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;overflow:visible}\n.mobile-nav .nav-btn{min-width:0;margin:0;padding:10px 4px;white-space:normal;text-align:center;overflow-wrap:anywhere;font-size:clamp(11px,3.2vw,14px)}\n.hero-breakdown{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;width:100%}\n.hero-breakdown>div{padding:10px}\n.finance-hero{padding:16px;gap:12px}\n.stats{grid-template-columns:repeat(2,minmax(0,1fr))}\n.stat{padding:12px}\n.toolbar,.form-grid,.row2,.document-actions{grid-template-columns:minmax(0,1fr)}\n.toolbar input{min-width:0;width:100%}\ninput:not([type=checkbox]),textarea,select{width:100%;font-size:16px}\n.login-shell{padding:16px;grid-template-columns:minmax(0,1fr)}\n.login-card{padding:20px;min-width:0}\n.dialog-card{min-width:0;max-width:100%}\ndialog{max-width:100%;width:100%;overflow-x:hidden}\n.dialog-actions button{min-width:0;flex:1 1 125px}\n.status-row{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr) 26px;gap:8px}\n.recent-item{min-width:0;grid-template-columns:38px minmax(0,1fr)}\n.task-row{grid-template-columns:minmax(0,1fr) auto}\n.toast{max-width:calc(100% - 36px);overflow-wrap:anywhere}\n}\n'
 
 @app.get("/")
 def index():
@@ -534,10 +2063,12 @@ def manifest_json():
     return Response(MANIFEST_JSON, mimetype="application/manifest+json")
 
 
-# Render/Gunicorn imports this module. Initialize the schema at startup.
-if DATABASE_URL:
-    init_db()
+# Initialisation for the local Waitress service.
+STYLES_CSS += '/* 2.3.8: compact invoice actions, email draft and update controls */\n.invoice-preview-toolbar{flex-wrap:wrap}\n.invoice-preview-heading{min-width:0;flex:1 1 140px}\n#invoiceMailOpen,#invoicePdfDownload{white-space:nowrap}\n#invoiceMailDialog{max-width:min(660px,100%);width:100%;max-height:92dvh;overflow:auto}\n#invoiceMailForm{min-width:0}\n#invoiceMailForm .form-grid{padding-bottom:12px}\n#mailBody,#smtpSignature{font-weight:400;line-height:1.45}\n.mail-attachment{background:var(--surface2);border:1px solid var(--line);border-radius:12px;padding:12px;overflow-wrap:anywhere}\n#updateJob{overflow-wrap:anywhere}\n#manualUpdate{margin-top:12px}\n#manualUpdate summary{cursor:pointer;font-weight:600}\n#mailSettingsCard{margin-top:12px}\n#mailSettingsCard form{margin-top:16px}\n@media(max-width:600px){.invoice-preview-toolbar{gap:6px;padding:10px}.invoice-preview-heading{flex:1 1 100%;order:-2;padding-right:44px}.invoice-preview-toolbar #closeInvoicePreview{position:absolute;top:8px;right:8px}.invoice-preview-toolbar #invoicePdfDownload,.invoice-preview-toolbar #invoiceMailOpen{flex:1;text-align:center;min-height:44px}.invoice-preview-toolbar{position:relative}#invoiceMailDialog{max-height:90dvh}#invoiceMailForm .form-grid{grid-template-columns:1fr}}\n'
+
+init_db()
 
 if __name__ == "__main__":
     init_db()
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "8081")))
+

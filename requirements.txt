@@ -1,4 +1,2 @@
-Flask>=3.0,<4
-psycopg[binary]>=3.1,<4
-bcrypt>=4,<6
-gunicorn>=22,<24
+Flask>=3,<4
+waitress>=3,<4

@@ -1,7 +1,16 @@
 {
-  "version": "2.3.2",
+  "version": "2.3.3",
   "released_at": "2026-12-30",
   "history": [
+    {
+      "version": "2.3.3",
+      "date": "2026-12-30",
+      "changes": [
+        "Rechnungsvorschau zeigt die vollständige A4-Seite formatfüllend ohne abgeschnittene Ränder; Vergrößern, Verkleinern und Zurück zur Ganzseitenansicht.",
+        "Seitennavigation bei mehrseitigen Rechnungen; PDF-Download unverändert als A4-PDF.",
+        "Neuer bearbeitbarer Umsatzsteuerhinweis; bisheriger Standardtext wird automatisch ersetzt, eigene Einstellungen bleiben erhalten."
+      ]
+    },
     {
       "version": "2.3.2",
       "date": "2026-12-30",

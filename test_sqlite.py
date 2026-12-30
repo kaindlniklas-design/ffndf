@@ -211,26 +211,53 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "Liebe Testperson," in rendered and "Muster &lt;Firma&gt;" in rendered
     if a.invoice_pdf_available():
         assert ok(a.api_sponsor_invoice_pdf,None,test_invoice).body.startswith(b"%PDF-")
+    # Prepared PDF: synthetic background, no personal data. Metadata must
+    # not appear in generated invoice; imported template is never public.
+    if a.invoice_background_available():
+        from pypdf import PdfReader,PdfWriter
+        from reportlab.pdfgen import canvas
+        from reportlab.lib.pagesizes import A4
+        layout_source=ok(a.api_invoice_layout_get).body
+        metadata={"format":"FFNDF_INVOICE_LAYOUT_V1",**layout_source}
+        b=io.BytesIO();cv=canvas.Canvas(b,pagesize=A4);cv.drawString(60,790,"TESTBRIEFBOGEN");cv.save();b.seek(0)
+        writer=PdfWriter();writer.add_page(PdfReader(b).pages[0])
+        writer.add_metadata({"/FFNDfTemplate":json.dumps(metadata)})
+        buf=io.BytesIO();writer.write(buf)
+        encoded="data:application/pdf;base64,"+base64.b64encode(buf.getvalue()).decode()
+        assert call(a.api_invoice_layout_preview_pdf,{"background_pdf":"data:application/pdf;base64,abc"})[1]==400
+        preview=ok(a.api_invoice_layout_preview_pdf,{"background_pdf":encoded}).body
+        assert preview["layout"]["background_pdf"]==encoded
+        assert not ok(a.api_invoice_layout_get).body["layout"]["background_pdf"]
+        assert ok(a.api_invoice_layout_put,preview).body["layout"]["background_pdf"]==encoded
+        assert call(a.api_invoice_layout_put,{"layout":{"use_signature":False}})[1]==400
+        output=ok(a.api_sponsor_invoice_pdf,None,test_invoice).body
+        pdf=PdfReader(io.BytesIO(output))
+        assert "TESTBRIEFBOGEN" in pdf.pages[0].extract_text()
+        assert "/FFNDfTemplate" not in pdf.metadata
+        assert ok(a.api_sponsor_invoice,None,test_invoice).body.startswith(b"%PDF-")
+        assert ok(a.api_invoice_layout_put,{"layout":{"background_pdf":""}}).body["layout"]["background_pdf"]==""
+        assert "A4" in ok(a.api_sponsor_invoice,None,test_invoice).body
     old_cookies=req.cookies;req.cookies={}
     assert call(a.api_invoice_layout_get)[1]==401
+    assert call(a.api_invoice_layout_preview_pdf,{"background_pdf":""})[1]==401
     assert call(a.api_sponsor_invoice,None,test_invoice)[1]==401
     req.cookies=old_cookies
     print("OK: Private Rechnungsvorlage, Bildvalidierung, Rechnungsanrede, Druckansicht/PDF und bestehende Rechnungsnummer.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.3.0" and len(system["history"])==8
+    assert system["installed"]=="2.3.1" and len(system["history"])==9
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.3.1","released_at":"2026-12-29","history":[{"version":"2.3.1","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.3.2","released_at":"2026-12-29","history":[{"version":"2.3.2","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.3.1"
+    assert remote["update_available"] and remote["latest"]=="2.3.2"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.3.0"
+    assert offline["check_error"] and offline["installed"]=="2.3.1"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

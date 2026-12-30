@@ -1,7 +1,16 @@
 {
-  "version": "2.3.0",
+  "version": "2.3.1",
   "released_at": "2026-12-30",
   "history": [
+    {
+      "version": "2.3.1",
+      "date": "2026-12-30",
+      "changes": [
+        "Vorbereitete private A4-PDF-Rechnungsvorlage direkt in den Einstellungen importieren.",
+        "Originalbriefkopf, feste Kontaktdaten, Unterschrift und Fußzeile bleiben unverändert; die App füllt die freien Bereiche mit Rechnungsdaten.",
+        "PDF-Rechnungsansicht direkt aus der Vorlage; bei langen Rechnungen flexibles Layout mit denselben Bildern. Bestehende JSON-Vorlagen bleiben kompatibel."
+      ]
+    },
     {
       "version": "2.3.0",
       "date": "2026-12-30",

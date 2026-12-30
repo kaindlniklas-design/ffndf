@@ -215,6 +215,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "A4" in rendered and "Musterfeuerwehr" in rendered and "AT00 TEST" in rendered
     assert "Unterschrift des Kommandanten" in rendered and "2027-001" not in rendered
     assert a.DEFAULT_TAX_NOTE in rendered
+    assert "<th>Leistungen</th>" in rendered and "<th>Beschreibung</th>" not in rendered
+    assert '<ul class="invoice-benefits"><li>A</li><li>B</li></ul>' in rendered
+    assert a.invoice_benefit_lines({"benefits":" A \nB\nA\n"})==["A","B"]
+    assert a.invoice_benefit_lines({"benefits":""})==["Sponsoring des Feuerwehrfestes"]
     settings=ok(a.api_settings_get).body["settings"]
     assert settings["show_invoice_number"] is False
     assert settings["tax_note"]==a.DEFAULT_TAX_NOTE
@@ -232,10 +236,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert a.no_cache(Response()).headers["X-Frame-Options"]=="SAMEORIGIN"
     req.path="/api/settings"
     assert a.no_cache(Response()).headers["X-Frame-Options"]=="DENY"
-    test_invoice=ok(a.api_sponsor_create,{"year":year,"company":"Muster <Firma>","package":"Silber","invoice_salutation":"Liebe Testperson","address":"Teststraße 2"}).body["id"]
+    invoice_benefits=["Testleistung A","Testleistung B","Testleistung C","Testleistung D","Testleistung E","Logo & Website"]
+    test_invoice=ok(a.api_sponsor_create,{"year":year,"company":"Muster <Firma>","package":"Silber","invoice_salutation":"Liebe Testperson","address":"Teststraße 2","benefits":"\n".join(invoice_benefits)}).body["id"]
     ok(a.api_invoice_number,None,test_invoice)
     rendered=ok(a.api_sponsor_invoice,None,test_invoice).body
     assert "Liebe Testperson," in rendered and "Muster &lt;Firma&gt;" in rendered
+    assert "<li>Logo &amp; Website</li>" in rendered
     if a.invoice_pdf_available():
         assert ok(a.api_sponsor_invoice_pdf,None,test_invoice).body.startswith(b"%PDF-")
     # Prepared PDF: synthetic background, no personal data. Metadata must
@@ -261,6 +267,10 @@ with tempfile.TemporaryDirectory() as tmp:
         pdf=PdfReader(io.BytesIO(output))
         extracted=" ".join(page.extract_text() for page in pdf.pages)
         assert "TESTBRIEFBOGEN" in extracted
+        assert "Leistungen" in extracted and "Beschreibung" not in extracted
+        assert len(pdf.pages)==1
+        for benefit in invoice_benefits:
+            assert any(line.strip().endswith(benefit) for line in extracted.splitlines()),benefit
         assert "nicht umsatzsteuerbar" in " ".join(extracted.split()) and "keine Umsatzsteuer ausgewiesen" in " ".join(extracted.split())
         assert "2027-002" not in extracted
         assert "/FFNDfTemplate" not in pdf.metadata
@@ -285,19 +295,19 @@ with tempfile.TemporaryDirectory() as tmp:
     print("OK: Private Rechnungsvorlage, Bildvalidierung, Rechnungsanrede, Druckansicht/PDF und bestehende Rechnungsnummer.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.3.3" and len(system["history"])==11
+    assert system["installed"]=="2.3.4" and len(system["history"])==12
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.3.4","released_at":"2026-12-29","history":[{"version":"2.3.4","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.3.5","released_at":"2026-12-29","history":[{"version":"2.3.5","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.3.4"
+    assert remote["update_available"] and remote["latest"]=="2.3.5"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.3.3"
+    assert offline["check_error"] and offline["installed"]=="2.3.4"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

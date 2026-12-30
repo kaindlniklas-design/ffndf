@@ -1,4 +1,4 @@
-# FF Niederndorf – Sponsoring & Spenden, Version 2.1.0
+# FF Niederndorf – Sponsoring & Spenden, Version 2.2.0
 
 Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
 Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
@@ -9,7 +9,8 @@ aus der bestehenden ffndf-App übernommen. Beträge und Werbeleistungen lassen s
 - Jahresübersicht: zugesagte Beträge, tatsächliche Geldeingänge, offene Beträge.
 - Sponsoren: kompakte, aufklappbare Liste ohne seitliches Scrollen; Kontaktdaten, Paket, Status, Teilzahlungen (kumuliert), letzte Zahlung, Fälligkeit, Werbeleistungs-Checkliste, Notizen.
 - Spenden: Geldspenden (auch Teilzahlungen) und Sachspenden mit getrenntem Schätzwert, anonyme Spenden, Zweck, Zahlung/Gegenstand, Dankstatus.
-- Offene Aufgaben: Zahlungszusagen, Leistungen, Spendenzusagen, ausstehender Dank.
+- Offene Aufgaben: Zahlungszusagen, Leistungen, Spendenzusagen, ausstehender Dank. Unter **Druckdaten & Werbeleistungen** Leistung auswählen und Sponsor direkt als erledigt markieren; abgesagte Sponsorings werden ausgeschlossen. Optional nur zugesagte oder offene Einträge anzeigen.
+- Sponsorlogo: manuelles Häkchen (auch für extern vorhandene Dateien), Datei hochladen/ersetzen/entfernen und herunterladen. PNG, JPG, WebP, PDF, SVG, EPS und AI (PDF-/EPS-basiert), bis 10 MiB. Dateiinhalte werden ausschließlich als Download ausgeliefert und in SQLite gespeichert; Sicherungen können entsprechend größer werden. Tatsächlich gespeicherte Dateien werden bei Jahresübernahme wiederverwendet, manuelle Logo-Häkchen ohne Datei nicht.
 - Druckbare Rechnungen und Zahlungs-/Empfangsbestätigungen, Jahresübersicht sowie CSV-Export.
 - CSV-Export und Jahresübernahme der Sponsor-Stammdaten ohne Zahlungs- oder Rechnungshistorie über das Drei-Punkte-Menü neben dem Statusfilter. Zieljahr vorher unter Fest & Sponsoring speichern; bei der Übernahme werden Preis und Standardleistungen des Zieljahres verwendet.
 - Fest & Sponsoring: jährliche Festdaten, Programm, Sponsoring-Fristen, Werbeleistungskatalog, Paketpreise und Paket-Zuordnung pflegen. Vorlagen eines anderen Jahres laden, ohne Festtermine zu übernehmen.

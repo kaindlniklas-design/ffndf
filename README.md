@@ -1,4 +1,4 @@
-# FF Niederndorf – Sponsoring & Spenden, Version 2.3.2
+# FF Niederndorf – Sponsoring & Spenden, Version 2.3.3
 
 Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
 Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
@@ -52,7 +52,10 @@ Absender, Bankdaten, Kontakt und Zahlungsbedingungen vor der Verwendung prüfen.
 
 Im Sponsor die optionale Rechnungsanrede eintragen und die Rechnung öffnen.
 Die Vorschau öffnet innerhalb der App mit einem Schließen-X oben rechts.
-PDF speichern oder bei fehlendem PDF-Paket die HTML-Druckansicht verwenden.
+Mit Poppler wird die gesamte A4-Seite an den verfügbaren Bildschirm angepasst.
+Mit +/− vergrößern und verkleinern; „Ganze Seite“ stellt die Einpassung wieder her.
+Bei mehreren Seiten stehen Pfeile zur Seitennavigation zur Verfügung.
+PDF speichern oder bei fehlendem PDF-Paket die responsive HTML-Druckansicht verwenden.
 Unter Einstellungen → Organisation & Rechnungen den Umsatzsteuerhinweis
 prüfen und bei Bedarf anpassen. Standardmäßig wird die Rechnungsnummer im
 Dokument nicht angezeigt; die Anzeige lässt sich dort wieder einschalten.
@@ -62,13 +65,13 @@ Vorhandene Rechnungsnummern werden weiterverwendet. Die Ausgabe basiert auf
 den aktuell gespeicherten Sponsordaten und der aktuellen Vorlage; ausgestellte
 Rechnungen separat archivieren. Die App sendet Rechnungen nicht automatisch.
 
-Für den direkten A4-PDF-Download auf dem Pi optional die Systempakete installieren:
+Für A4-PDF-Download und Ganzseitenvorschau auf dem Pi die Systempakete installieren:
 
 ```bash
-sudo apt-get install -y python3-reportlab python3-pypdf fonts-crosextra-carlito
+sudo apt-get install -y python3-reportlab python3-pypdf fonts-crosextra-carlito poppler-utils
 ```
 
-Ohne ReportLab steht die A4-Druckansicht bereit. Carlito ähnelt der metrischen
+Ohne ReportLab oder Poppler steht die HTML-Druckansicht bereit. Carlito ähnelt der metrischen
 Schrift der Vorlage; ohne sie wird Helvetica verwendet.
 
 ## Daten und Betrieb

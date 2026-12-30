@@ -27,7 +27,7 @@ app.config["MAX_CONTENT_LENGTH"] = LOGO_MAX_BYTES + JSON_MAX_BYTES
 app.config["MAX_FORM_MEMORY_SIZE"] = JSON_MAX_BYTES
 DB_PATH = Path(os.environ.get("FFNDF_DB", str(Path(__file__).parent / "data" / "ffndf.sqlite3"))).resolve()
 
-APP_VERSION = "2.3.3"
+APP_VERSION = "2.3.4"
 OLD_TAX_NOTE = "Für diese Leistung besteht keine Umsatzsteuerpflicht. Es wird keine Umsatzsteuer verrechnet."
 DEFAULT_TAX_NOTE = ("Die Freiwillige Feuerwehr Niederndorf ist eine Körperschaft öffentlichen Rechts. "
                     "Die gegenständliche Leistung ist gemäß § 2 Abs. 3 UStG 1994 nicht umsatzsteuerbar. "
@@ -1139,6 +1139,11 @@ def invoice_filename(s,org):
     return "Rechnung-"+(label or str(s["year"]))+".pdf"
 
 
+def invoice_benefit_lines(s):
+    """Keep the original agreed service names and their order; never add a service."""
+    return list(dict.fromkeys(x.strip() for x in (s.get("benefits") or "").splitlines() if x.strip())) or ["Sponsoring des Feuerwehrfestes"]
+
+
 def invoice_html(s,org,layout,fest,embedded=False):
     def esc(value):
         return html.escape(str(value if value is not None else ""),quote=True)
@@ -1170,8 +1175,8 @@ def invoice_html(s,org,layout,fest,embedded=False):
     details=contact("Tel:",layout.get("commander_phone"))+contact("Email:",layout.get("commander_email"))
     if layout.get("editor_name"):
         details+='<dt class="editor">Bearbeiter:</dt><dd class="editor">'+esc(layout["editor_name"])+'</dd>'
-    benefits=", ".join(dict.fromkeys(x.strip() for x in (s.get("benefits") or "").splitlines() if x.strip()))
-    description="Logoplatzierung "+benefits if benefits else "Sponsoring des Feuerwehrfestes"
+    benefits=invoice_benefit_lines(s)
+    benefit_list='<ul class="invoice-benefits">'+''.join(f'<li>{esc(x)}</li>' for x in benefits)+'</ul>' 
     amount=esc(invoice_euro(s["amount"]))
     account_holder=layout.get("account_holder") or org.get("organization")
     ref=invoice_payment_reference(s,org,layout)
@@ -1209,9 +1214,11 @@ body{{margin:0;color:#111;background:#edf0f3;font-family:Calibri,Carlito,"Arial"
 .position-table{{width:100%;border-collapse:collapse;table-layout:fixed;text-align:center;break-inside:avoid}}
 .position-table th{{font-weight:bold;font-size:11pt;border-bottom:1px solid #111;padding:0 1mm 0.5mm}}
 .position-table th:first-child{{width:29%}}.position-table th:nth-child(2){{width:43%}}.position-table th:last-child{{width:28%}}
-.position-table td{{padding:9mm 2mm;vertical-align:top}}
+.position-table td{{padding:4mm 2mm;vertical-align:top}}
 .position-table td:first-child{{font-weight:bold}}
-.position-table td:nth-child(2){{font-size:9pt}}
+.position-table td:nth-child(2){{font-size:10pt;text-align:left}}
+.invoice-benefits{{list-style:disc;margin:0;padding:0 0 0 4mm;line-height:1.35}}
+.invoice-benefits li{{margin:0;padding:0;break-inside:avoid}}
 .position-table tbody tr{{height:35mm}}
 .total-row{{display:grid;grid-template-columns:43% 29% 28%;margin-top:10mm;align-items:end;break-inside:avoid}}
 .total-row strong{{text-align:center;border-bottom:3px double #111;padding:0 0 1mm;font-size:10.5pt}}
@@ -1245,8 +1252,8 @@ body{{margin:0;color:#111;background:#edf0f3;font-family:Calibri,Carlito,"Arial"
 <p class="subject"><b>Betreff:</b> {esc(subject)}</p>
 <p class="greeting">{esc(greeting)}</p>
 <p class="intro">im Namen der {esc(invoice_organization_genitive(org["organization"]))} bedanke ich mich sehr herzlich für die Unterstützung im Zuge unseres Feuerwehrfestes und bitte um Überweisung folgender Positionen:</p>
-<table class="position-table"><thead><tr><th>Schaltung</th><th>Beschreibung</th><th>Zwischensumme</th></tr></thead>
-<tbody><tr><td>Werbepaket {esc(str(s.get("package") or "").upper())}</td><td>{esc(description)}</td><td>{amount}</td></tr></tbody></table>
+<table class="position-table"><thead><tr><th>Schaltung</th><th>Leistungen</th><th>Zwischensumme</th></tr></thead>
+<tbody><tr><td>Werbepaket {esc(str(s.get("package") or "").upper())}</td><td>{benefit_list}</td><td>{amount}</td></tr></tbody></table>
 <div class="total-row"><strong>Gesamtsumme:</strong><strong>{amount}</strong></div>
 <section class="signoff"><div class="signature-space">{signature}</div>{f'<p class="signer">{esc(commander)}</p>' if commander else '<p class="signer">Kommandant</p>'}</section>
 <section class="bank"><p><b>Bankdaten:</b></p><p>{esc(account_holder)}</p><p><b>IBAN:</b> {esc(org.get("iban"))}</p><p><b>BIC:</b> {esc(org.get("bic"))}</p><p><b>Verwendungszweck:</b> {esc(ref)}</p>{extras}</section>
@@ -1358,8 +1365,7 @@ def invoice_pdf(s,org,layout,fest):
     if address:company+="<br/>"+esc(address)
     greeting=(s.get("invoice_salutation") or "").strip() or "Guten Tag,"
     if greeting[-1] not in ",.!":greeting+=","
-    benefits=", ".join(dict.fromkeys(x.strip() for x in (s.get("benefits") or "").splitlines() if x.strip()))
-    description="Logoplatzierung "+benefits if benefits else "Sponsoring des Feuerwehrfestes"
+    benefits=invoice_benefit_lines(s)
     amount=invoice_euro(s["amount"])
     commander=layout.get("commander_name","")
     intro="im Namen der "+esc(invoice_organization_genitive(org["organization"]))+" bedanke ich mich sehr herzlich für die Unterstützung im Zuge unseres Feuerwehrfestes und bitte um Überweisung folgender Positionen:"
@@ -1386,9 +1392,16 @@ def invoice_pdf(s,org,layout,fest):
     greetingp=para(esc(greeting))
     introp=para(intro)
     cols=[137,204,body_w-341]
-    heading=[para("Schaltung",12,True,TA_CENTER),para("Beschreibung",12,True,TA_CENTER),para("Zwischensumme",12,True,TA_CENTER)]
+    heading=[para("Schaltung",12,True,TA_CENTER),para("Leistungen",12,True,TA_CENTER),para("Zwischensumme",12,True,TA_CENTER)]
+    # Separate paragraphs allow clean bullet alignment, hanging indents and
+    # row splitting for unusually long lists in the flexible PDF version.
+    benefit_style=ParagraphStyle("invoiceBenefit",fontName=normal,fontSize=10.5,leading=13,
+                                  alignment=TA_LEFT,leftIndent=10,bulletIndent=0,
+                                  firstLineIndent=0,spaceBefore=0,spaceAfter=0,
+                                  splitLongWords=True,textColor=colors.black)
+    benefit_paragraphs=[Paragraph(esc(x),benefit_style,bulletText="•") for x in benefits]
     row=[para("Werbepaket "+esc(str(s.get("package") or "").upper()),11,True,TA_CENTER),
-         para(esc(description),9,False,TA_CENTER),para(esc(amount),11,False,TA_CENTER)]
+         benefit_paragraphs,para(esc(amount),11,False,TA_CENTER)]
     total1=para("Gesamtsumme:",11,True,TA_CENTER);total2=para(esc(amount),11,True,TA_CENTER)
     signer=para(esc(commander or "Kommandant"),11,True)
     bank=para(bank_markup,10.5,leading=13)
@@ -1405,9 +1418,11 @@ def invoice_pdf(s,org,layout,fest):
     intro_top=greeting_top+height(greetingp,body_w)+14
     header_top=max(424,intro_top+height(introp,body_w)+25)
     line_top=header_top+max(height(x,w-4) for x,w in zip(heading,cols))+1
-    content_top=line_top+28
-    row_h=max(height(x,w-9) for x,w in zip(row,cols))
-    total_top=max(570,content_top+row_h+30)
+    content_top=line_top+14
+    def cell_height(cell,w):
+        return sum(height(p,w) for p in cell) if isinstance(cell,list) else height(cell,w)
+    row_h=max(cell_height(x,w-9) for x,w in zip(row,cols))
+    total_top=max(570,content_top+row_h+23)
     signature_top=total_top+18
     sign_top=signature_top+56
     bank_top=max(687,sign_top+height(signer,body_w)+26)
@@ -1439,8 +1454,11 @@ def invoice_pdf(s,org,layout,fest):
         for p,w in zip(heading,cols):draw(p,x+2,header_top,w-4);x+=w
         cv.setLineWidth(.6);cv.line(left,H-line_top,right,H-line_top)
         x=left
-        for p,w in zip(row,cols):
-            draw(p,x+4,content_top+(row_h-height(p,w-9))/2,w-9);x+=w
+        for cell,w in zip(row,cols):
+            top=content_top
+            for p in (cell if isinstance(cell,list) else [cell]):
+                top+=draw(p,x+4,top,w-9)
+            x+=w
         draw(total1,left+cols[0]+cols[1]*.27,total_top,cols[1]*.73)
         draw(total2,left+cols[0]+cols[1],total_top,cols[2])
         y=H-(total_top+16);cv.line(264,y,right,y);cv.line(264,y-2,right,y-2)
@@ -1465,7 +1483,7 @@ def invoice_pdf(s,org,layout,fest):
     pair=Table([[recipient,para(right_text,9)]],colWidths=[body_w*.55,body_w*.45],style=[("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),0)])
     flow.extend([Spacer(1,12),pair,Spacer(1,12),datep,subjectp,Spacer(1,12),greetingp,Spacer(1,12),introp,Spacer(1,20)])
     table=Table([heading,row],colWidths=cols,repeatRows=1,splitByRow=1,splitInRow=1,
-          style=TableStyle([("LINEBELOW",(0,0),(-1,0),.6,colors.black),("VALIGN",(0,0),(-1,-1),"MIDDLE"),("TOPPADDING",(0,1),(-1,1),12),("BOTTOMPADDING",(0,1),(-1,1),12)]))
+          style=TableStyle([("LINEBELOW",(0,0),(-1,0),.6,colors.black),("VALIGN",(0,0),(-1,-1),"TOP"),("TOPPADDING",(0,1),(-1,1),12),("BOTTOMPADDING",(0,1),(-1,1),12)]))
     flow.append(table)
     totals=Table([["",total1,total2]],colWidths=cols,style=[("LINEBELOW",(1,0),(2,0),1,colors.black)])
     flow.extend([Spacer(1,15),totals,Spacer(1,12)])

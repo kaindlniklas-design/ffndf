@@ -1,4 +1,4 @@
-# FF Niederndorf – Sponsoring & Spenden, Version 2.3.5
+# FF Niederndorf – Sponsoring & Spenden, Version 2.3.6
 
 Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
 Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
@@ -14,7 +14,7 @@ aus der bestehenden ffndf-App übernommen. Beträge und Werbeleistungen lassen s
 - Druckbare Rechnungen und Zahlungs-/Empfangsbestätigungen, Jahresübersicht sowie CSV-Export.
 - CSV-Export und Jahresübernahme der Sponsor-Stammdaten ohne Zahlungs- oder Rechnungshistorie über das Drei-Punkte-Menü neben dem Statusfilter. Zieljahr vorher unter Fest & Sponsoring speichern; bei der Übernahme werden Preis und Standardleistungen des Zieljahres verwendet.
 - Fest & Sponsoring: jährliche Festdaten, Programm, Sponsoring-Fristen, Werbeleistungskatalog, Paketpreise und Paket-Zuordnung pflegen. Vorlagen eines anderen Jahres laden, ohne Festtermine zu übernehmen.
-- Vereinbarte Gegenleistungen im Sponsorendialog per Checkbox auswählen, Zusatzleistungen individuell ergänzen. Paketwahl lädt Jahresvorlagen; bestehende Vereinbarungen werden durch Speichern der Jahresvorlagen nicht verändert.
+- Vereinbarte Gegenleistungen im Sponsorendialog per Checkbox auswählen, Zusatzleistungen über einen Eingabedialog individuell ergänzen und mit dem Sponsor speichern. Paketwahl lädt Jahresvorlagen; bestehende Vereinbarungen werden durch Speichern der Jahresvorlagen nicht verändert.
 - Bei der ersten Aktualisierung wird eine separate Tabelle fest_years angelegt. Bestehende Sponsor- und Spendeneinträge bleiben unverändert.
 - Geschützter Login mit Einrichtungscode, maximal zwei Konten wie bisher, Admin-Einstellungen.
 - SQLite-Datenbank, tägliche lokale Datensicherung (30 Tage), eigener systemd-Dienst.
@@ -50,7 +50,8 @@ SQLite-Datenbank und werden mitgesichert; keine privaten Vorlagen in GitHub
 hochladen. Eine Unterschrift nur mit entsprechender Freigabe aktivieren.
 Absender, Bankdaten, Kontakt und Zahlungsbedingungen vor der Verwendung prüfen.
 
-Im Sponsor die optionale Rechnungsanrede eintragen und die Rechnung öffnen.
+Im Sponsor die optionale Rechnungsanrede sowie bei Bedarf den Adresszusatz eintragen und die Rechnung öffnen.
+Der Adresszusatz steht als separate Zeile vor der Straßenadresse und wird bei der Jahresübernahme und beim CSV-Export berücksichtigt.
 Werbepaket und Zwischensumme stehen oben bündig; die Spalte Leistungen
 listet jede tatsächlich vereinbarte Leistung einzeln auf, etwas eingerückt unter der Überschrift.
 Die Vorschau öffnet innerhalb der App mit einem Schließen-X oben rechts.

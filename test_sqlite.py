@@ -2,7 +2,7 @@
 Run with: python3 test_sqlite.py
 No server or external modules required. Use only a temporary database.
 """
-import os, tempfile, types, sys, importlib
+import os, tempfile, types, sys, importlib, io, json, sqlite3
 class Response:
     def __init__(self,body=None,**kwargs): self.body=body;self.cookies={};self.headers=kwargs.get('headers',{})
     def set_cookie(self,k,v,**kwargs): self.cookies[k]=v
@@ -16,7 +16,7 @@ class Args(dict):
         try:return type(v) if type else v
         except (ValueError,TypeError):return d
 class Request:
-    def __init__(self):self.body={};self.args=Args();self.cookies={}
+    def __init__(self):self.body={};self.args=Args();self.cookies={};self.mimetype="application/json";self.form={};self.files={}
     def get_json(self,**kwargs):return self.body
 req=Request()
 flask=types.ModuleType('flask');flask.Flask=Flask;flask.Response=Response;flask.jsonify=lambda **kw:Response(kw);flask.request=req
@@ -49,6 +49,9 @@ with tempfile.TemporaryDirectory() as tmp:
     before=ok(a.api_sponsors).body["sponsors"][0]
     with a.db_connect() as conn:
         conn.execute("DROP TABLE fest_years")
+        conn.execute("DROP TABLE sponsor_logos")
+        conn.execute("DROP TABLE logo_assets")
+        conn.execute("ALTER TABLE sponsors DROP COLUMN logo_received")
     a.init_db()
     assert ok(a.api_sponsors).body["sponsors"][0]==before
     annual=ok(a.api_fest_get,None,year).body
@@ -112,21 +115,90 @@ with tempfile.TemporaryDirectory() as tmp:
     assert year in ok(a.api_years).body['years']
     a.init_db()
     assert len(ok(a.api_sponsors).body['sponsors'])==1
+    # The per-benefit endpoint changes one fulfilment at a time and preserves all other data.
+    req.args=Args(year=str(year))
+    assert call(a.api_benefit_completion,{"year":year,"benefit":"not agreed","completed":True},sid)[1]==409
+    assert call(a.api_benefit_completion,{"year":year+1,"benefit":"A","completed":True},sid)[1]==404
+    assert ok(a.api_benefit_completion,{"year":year,"benefit":"B","completed":False},sid).body["completed_benefits"]==["A"]
+    assert ok(a.api_benefit_completion,{"year":year,"benefit":"B","completed":True},sid).body["completed_benefits"]==["A","B"]
+    assert ok(a.api_benefit_completion,{"year":year,"benefit":"B","completed":True},sid).body["completed_benefits"]==["A","B"]
+    assert ok(a.api_sponsors).body["sponsors"][0]["completed_benefits"]==["A","B"]
+    logo_year=2030
+    req.args=Args(year=str(logo_year))
+    new={"year":logo_year,"company":"Logo Beispiel","package":"Silber","benefits":"Festflyer\nWebsite","logo_received":True}
+    lid=ok(a.api_sponsor_create,new).body["id"]
+    row=ok(a.api_sponsors).body["sponsors"][0]
+    assert row["logo_received"] and not row["logo_name"]
+    assert call(a.api_sponsor_logo,None,lid)[1]==404
+    class Upload(io.BytesIO):
+        def __init__(self,name,content):
+            super().__init__(content);self.filename=name
+    def multipart(fn,payload,name,content,*args):
+        req.mimetype="multipart/form-data";req.form={"payload":json.dumps(payload)};req.files={"logo":Upload(name,content)}
+        try:return call(fn,None,*args)
+        finally:req.mimetype="application/json";req.form={};req.files={}
+    sample=b"%PDF-1.4\n% test artwork\n"
+    assert multipart(a.api_sponsor_update,new,"wrong.pdf",b"not a pdf",lid)[1]==400
+    assert multipart(a.api_sponsor_update,new,"Logo Firma.pdf",sample,lid)[1]==200
+    row=ok(a.api_sponsors).body["sponsors"][0]
+    assert row["logo_received"] and row["logo_name"]=="Logo Firma.pdf" and row["logo_size"]==len(sample)
+    downloaded=ok(a.api_sponsor_logo,None,lid)
+    assert downloaded.body==sample and "attachment" in downloaded.headers["Content-Disposition"]
+    assert "Logo%20Firma.pdf" in downloaded.headers["Content-Disposition"]
+    old_cookies=req.cookies;req.cookies={}
+    assert call(a.api_sponsor_logo,None,lid)[1]==401
+    req.cookies=old_cookies
+    assert ok(a.api_benefit_completion,{"year":logo_year,"benefit":"Festflyer","completed":True},lid).body["completed_benefits"]==["Festflyer"]
+    assert ok(a.api_benefit_completion,{"year":logo_year,"benefit":"Website","completed":True},lid).body["completed_benefits"]==["Festflyer","Website"]
+    row=ok(a.api_sponsors).body["sponsors"][0]
+    assert row["logo_name"]=="Logo Firma.pdf" and row["completed_benefits"]==["Festflyer","Website"]
+    assert "Logo vorhanden" in ok(a.api_export).body
+    assert ok(a.api_rollover,{"from_year":logo_year,"to_year":logo_year+1}).body["count"]==1
+    req.args=Args(year=str(logo_year+1))
+    copied=ok(a.api_sponsors).body["sponsors"][0]
+    assert copied["logo_received"] and copied["logo_name"]=="Logo Firma.pdf" and copied["completed_benefits"]==[]
+    with a.db_connect() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM logo_assets").fetchone()["n"]==1
+        assert conn.execute("SELECT COUNT(*) AS n FROM sponsor_logos").fetchone()["n"]==2
+        with sqlite3.connect(tmp+"/backup.sqlite3") as dst:
+            conn.backup(dst)
+            assert dst.execute("SELECT content FROM logo_assets").fetchone()[0]==sample
+    # Removing a link cannot destroy the other year's logo.
+    req.args=Args(year=str(logo_year))
+    ok(a.api_sponsor_update,dict(new,remove_logo=True,logo_received=False),lid)
+    assert call(a.api_sponsor_logo,None,lid)[1]==404
+    assert not ok(a.api_sponsors).body["sponsors"][0]["logo_received"]
+    assert ok(a.api_sponsor_logo,None,copied["id"]).body==sample
+    req.args=Args(year=str(logo_year+1))
+    ok(a.api_sponsor_delete,None,copied["id"])
+    with a.db_connect() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM logo_assets").fetchone()["n"]==0
+    # Upload and create atomically, and reject oversize/unsupported artwork.
+    resp,status=multipart(a.api_sponsor_create,dict(new,company="Neuer Sponsor"),"neues.svg",b'<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    assert status==200
+    created=resp.body["id"]
+    assert ok(a.api_sponsor_logo,None,created).body.startswith(b"<svg")
+    assert multipart(a.api_sponsor_create,dict(new,company="Invalid"),"x.pdf",b"%PDF-"+b"x"*a.LOGO_MAX_BYTES)[1]==400
+    assert call(a.api_benefit_completion,{"year":logo_year,"benefit":"Festflyer","completed":"true"},created)[1]==400
+    ok(a.api_sponsor_update,dict(new,company="Neuer Sponsor",status="Abgesagt"),created)
+    assert call(a.api_benefit_completion,{"year":logo_year,"benefit":"Festflyer","completed":True},created)[1]==409
+    assert ok(a.api_sponsor_logo,None,created).body.startswith(b"<svg")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.1.0" and len(system["history"])==6
+    assert system["installed"]=="2.2.0" and len(system["history"])==7
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.1.1","released_at":"2026-12-29","history":[{"version":"2.1.1","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.2.1","released_at":"2026-12-29","history":[{"version":"2.2.1","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.1.1"
+    assert remote["update_available"] and remote["latest"]=="2.2.1"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.1.0"
+    assert offline["check_error"] and offline["installed"]=="2.2.0"
+    print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")
     print('OK: SQLite-Schema, Registrierung/Login, Sponsoring, Teil-/Vollzahlung, Werbeleistungen, Rechnungsnummer, Geld-/Sachspenden, Export, Jahresübernahme, Wiederstart.')

@@ -1,4 +1,4 @@
-# FF Niederndorf – Sponsoring & Spenden, Version 2.3.4
+# FF Niederndorf – Sponsoring & Spenden, Version 2.3.5
 
 Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
 Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
@@ -52,7 +52,7 @@ Absender, Bankdaten, Kontakt und Zahlungsbedingungen vor der Verwendung prüfen.
 
 Im Sponsor die optionale Rechnungsanrede eintragen und die Rechnung öffnen.
 Werbepaket und Zwischensumme stehen oben bündig; die Spalte Leistungen
-listet jede tatsächlich vereinbarte Leistung einzeln auf.
+listet jede tatsächlich vereinbarte Leistung einzeln auf, etwas eingerückt unter der Überschrift.
 Die Vorschau öffnet innerhalb der App mit einem Schließen-X oben rechts.
 Mit Poppler wird die gesamte A4-Seite an den verfügbaren Bildschirm angepasst.
 Mit +/− vergrößern und verkleinern; „Ganze Seite“ stellt die Einpassung wieder her.

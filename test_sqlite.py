@@ -48,6 +48,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Simulate the predecessor schema: the new table does not yet exist.
     before=ok(a.api_sponsors).body["sponsors"][0]
     with a.db_connect() as conn:
+        conn.execute("ALTER TABLE app_settings DROP COLUMN show_invoice_number")
         conn.execute("DROP TABLE invoice_layout")
         conn.execute("ALTER TABLE sponsors DROP COLUMN invoice_salutation")
         conn.execute("DROP TABLE fest_years")
@@ -204,7 +205,25 @@ with tempfile.TemporaryDirectory() as tmp:
     assert ok(a.api_invoice_number,None,sid).body["invoice_number"]==number
     rendered=ok(a.api_sponsor_invoice,None,sid).body
     assert "A4" in rendered and "Musterfeuerwehr" in rendered and "AT00 TEST" in rendered
-    assert "Unterschrift des Kommandanten" in rendered and "2027-001" in rendered
+    assert "Unterschrift des Kommandanten" in rendered and "2027-001" not in rendered
+    assert a.DEFAULT_TAX_NOTE in rendered
+    settings=ok(a.api_settings_get).body["settings"]
+    assert settings["show_invoice_number"] is False
+    assert settings["tax_note"]==a.DEFAULT_TAX_NOTE
+    # Number display is reversible without destroying the internal number.
+    ok(a.api_settings_put,{"settings":dict(settings,show_invoice_number=True)})
+    assert "2027-001" in ok(a.api_sponsor_invoice,None,sid).body
+    ok(a.api_settings_put,{"settings":dict(settings,show_invoice_number=False)})
+    assert "2027-001" not in ok(a.api_sponsor_invoice,None,sid).body
+    assert ok(a.api_invoice_number,None,sid).body["invoice_number"]==number
+    req.args=Args(embedded="1")
+    assert '<div class="actions">' not in ok(a.api_sponsor_invoice,None,sid).body
+    req.args=Args(year=str(year))
+    # Frame permission is restricted to the same-origin invoice preview.
+    req.path=f"/api/sponsors/{sid}/invoice"
+    assert a.no_cache(Response()).headers["X-Frame-Options"]=="SAMEORIGIN"
+    req.path="/api/settings"
+    assert a.no_cache(Response()).headers["X-Frame-Options"]=="DENY"
     test_invoice=ok(a.api_sponsor_create,{"year":year,"company":"Muster <Firma>","package":"Silber","invoice_salutation":"Liebe Testperson","address":"Teststraße 2"}).body["id"]
     ok(a.api_invoice_number,None,test_invoice)
     rendered=ok(a.api_sponsor_invoice,None,test_invoice).body
@@ -232,7 +251,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert call(a.api_invoice_layout_put,{"layout":{"use_signature":False}})[1]==400
         output=ok(a.api_sponsor_invoice_pdf,None,test_invoice).body
         pdf=PdfReader(io.BytesIO(output))
-        assert "TESTBRIEFBOGEN" in pdf.pages[0].extract_text()
+        extracted=" ".join(page.extract_text() for page in pdf.pages)
+        assert "TESTBRIEFBOGEN" in extracted
+        assert "Umsatzsteuerpflicht" in extracted and "Umsatzsteuer verrechnet" in extracted
+        assert "2027-002" not in extracted
         assert "/FFNDfTemplate" not in pdf.metadata
         assert ok(a.api_sponsor_invoice,None,test_invoice).body.startswith(b"%PDF-")
         assert ok(a.api_invoice_layout_put,{"layout":{"background_pdf":""}}).body["layout"]["background_pdf"]==""
@@ -245,19 +267,19 @@ with tempfile.TemporaryDirectory() as tmp:
     print("OK: Private Rechnungsvorlage, Bildvalidierung, Rechnungsanrede, Druckansicht/PDF und bestehende Rechnungsnummer.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.3.1" and len(system["history"])==9
+    assert system["installed"]=="2.3.2" and len(system["history"])==10
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.3.2","released_at":"2026-12-29","history":[{"version":"2.3.2","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.3.3","released_at":"2026-12-29","history":[{"version":"2.3.3","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.3.2"
+    assert remote["update_available"] and remote["latest"]=="2.3.3"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.3.1"
+    assert offline["check_error"] and offline["installed"]=="2.3.2"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

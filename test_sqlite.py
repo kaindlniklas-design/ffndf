@@ -48,6 +48,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Simulate the predecessor schema: the new table does not yet exist.
     before=ok(a.api_sponsors).body["sponsors"][0]
     with a.db_connect() as conn:
+        conn.execute("UPDATE app_settings SET tax_note=? WHERE id=1",(a.OLD_TAX_NOTE,))
         conn.execute("ALTER TABLE app_settings DROP COLUMN show_invoice_number")
         conn.execute("DROP TABLE invoice_layout")
         conn.execute("ALTER TABLE sponsors DROP COLUMN invoice_salutation")
@@ -57,6 +58,13 @@ with tempfile.TemporaryDirectory() as tmp:
         conn.execute("ALTER TABLE sponsors DROP COLUMN logo_received")
     a.init_db()
     assert ok(a.api_sponsors).body["sponsors"][0]==before
+    assert ok(a.api_settings_get).body["settings"]["tax_note"]==a.DEFAULT_TAX_NOTE
+    with a.db_connect() as conn:
+        conn.execute("UPDATE app_settings SET tax_note=? WHERE id=1",("Eigener Hinweis",))
+    a.init_db()
+    assert ok(a.api_settings_get).body["settings"]["tax_note"]=="Eigener Hinweis"
+    with a.db_connect() as conn:
+        conn.execute("UPDATE app_settings SET tax_note=? WHERE id=1",(a.DEFAULT_TAX_NOTE,))
     annual=ok(a.api_fest_get,None,year).body
     assert annual["saved"] and annual["config"]["packages"]["Gold"]["amount"]==300
     cfg=annual["config"]
@@ -253,33 +261,43 @@ with tempfile.TemporaryDirectory() as tmp:
         pdf=PdfReader(io.BytesIO(output))
         extracted=" ".join(page.extract_text() for page in pdf.pages)
         assert "TESTBRIEFBOGEN" in extracted
-        assert "Umsatzsteuerpflicht" in extracted and "Umsatzsteuer verrechnet" in extracted
+        assert "nicht umsatzsteuerbar" in " ".join(extracted.split()) and "keine Umsatzsteuer ausgewiesen" in " ".join(extracted.split())
         assert "2027-002" not in extracted
         assert "/FFNDfTemplate" not in pdf.metadata
         assert ok(a.api_sponsor_invoice,None,test_invoice).body.startswith(b"%PDF-")
+        req.args=Args(html="1",embedded="1")
+        assert "A4" in ok(a.api_sponsor_invoice,None,test_invoice).body
+        req.args=Args(year=str(year))
+        if a.invoice_preview_available():
+            image=ok(a.api_sponsor_invoice_preview,None,test_invoice,1)
+            assert image.body.startswith(b"\xff\xd8")
+            assert image.headers["X-FFNDF-Page-Count"]=="1"
+            assert call(a.api_sponsor_invoice_preview,None,test_invoice,0)[1]==404
+            assert call(a.api_sponsor_invoice_preview,None,test_invoice,2)[1]==404
         assert ok(a.api_invoice_layout_put,{"layout":{"background_pdf":""}}).body["layout"]["background_pdf"]==""
         assert "A4" in ok(a.api_sponsor_invoice,None,test_invoice).body
     old_cookies=req.cookies;req.cookies={}
     assert call(a.api_invoice_layout_get)[1]==401
     assert call(a.api_invoice_layout_preview_pdf,{"background_pdf":""})[1]==401
     assert call(a.api_sponsor_invoice,None,test_invoice)[1]==401
+    assert call(a.api_sponsor_invoice_preview,None,test_invoice,1)[1]==401
     req.cookies=old_cookies
     print("OK: Private Rechnungsvorlage, Bildvalidierung, Rechnungsanrede, Druckansicht/PDF und bestehende Rechnungsnummer.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.3.2" and len(system["history"])==10
+    assert system["installed"]=="2.3.3" and len(system["history"])==11
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.3.3","released_at":"2026-12-29","history":[{"version":"2.3.3","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.3.4","released_at":"2026-12-29","history":[{"version":"2.3.4","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.3.3"
+    assert remote["update_available"] and remote["latest"]=="2.3.4"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.3.2"
+    assert offline["check_error"] and offline["installed"]=="2.3.3"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

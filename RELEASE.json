@@ -1,7 +1,15 @@
 {
-  "version": "2.3.3",
+  "version": "2.3.4",
   "released_at": "2026-12-30",
   "history": [
+    {
+      "version": "2.3.4",
+      "date": "2026-12-30",
+      "changes": [
+        "Rechnungsposition: Werbepaket und Preis stehen oben bündig zur ersten Leistung.",
+        "Spalte Beschreibung in Leistungen umbenannt; vereinbarte Leistungen werden einzeln mit Aufzählungszeichen dargestellt, auch in PDF und HTML-Druckansicht."
+      ]
+    },
     {
       "version": "2.3.3",
       "date": "2026-12-30",

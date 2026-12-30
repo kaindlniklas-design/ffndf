@@ -1,7 +1,16 @@
 {
-  "version": "2.1.0",
-  "released_at": "2026-12-29",
+  "version": "2.2.0",
+  "released_at": "2026-12-30",
   "history": [
+    {
+      "version": "2.2.0",
+      "date": "2026-12-30",
+      "changes": [
+        "Logo vorhanden manuell markieren; Logo-Datei pro Sponsor hochladen, herunterladen, ersetzen und entfernen (bis 10 MB, auch Vektordateien).",
+        "Druckdaten & Werbeleistungen unter Aufgaben: Leistung auswählen, zugehörige Sponsoren mit Logo-Status anzeigen und Erledigung direkt abhaken. Häkchen werden im Sponsor gespeichert.",
+        "Logo-Dateien bleiben privat in der SQLite-Datenbank und werden mitgesichert; beim Jahreswechsel werden vorhandene Dateien ohne Datenverdopplung wiederverwendet."
+      ]
+    },
     {
       "version": "2.1.0",
       "date": "2026-12-29",

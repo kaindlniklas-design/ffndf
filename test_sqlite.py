@@ -48,6 +48,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # Simulate the predecessor schema: the new table does not yet exist.
     before=ok(a.api_sponsors).body["sponsors"][0]
     with a.db_connect() as conn:
+        conn.execute("DROP TABLE invoice_layout")
+        conn.execute("ALTER TABLE sponsors DROP COLUMN invoice_salutation")
         conn.execute("DROP TABLE fest_years")
         conn.execute("DROP TABLE sponsor_logos")
         conn.execute("DROP TABLE logo_assets")
@@ -183,21 +185,52 @@ with tempfile.TemporaryDirectory() as tmp:
     ok(a.api_sponsor_update,dict(new,company="Neuer Sponsor",status="Abgesagt"),created)
     assert call(a.api_benefit_completion,{"year":logo_year,"benefit":"Festflyer","completed":True},created)[1]==409
     assert ok(a.api_sponsor_logo,None,created).body.startswith(b"<svg")
+    # Private invoice template, both image slots, greeting, PDF and legacy number.
+    default_layout=ok(a.api_invoice_layout_get).body["layout"]
+    assert not default_layout["use_signature"]
+    # A generated 1 px PNG, not a real logo or signature.
+    import struct,zlib,base64
+    def chunk(tag,data):
+        return struct.pack(">I",len(data))+tag+data+struct.pack(">I",zlib.crc32(tag+data)&0xffffffff)
+    px=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(b"\x00\xff\xff\xff"))+chunk(b"IEND",b"")
+    img="data:image/png;base64,"+base64.b64encode(px).decode()
+    invoice_config={"layout":{"logo":img,"signature":img,"use_signature":True,"commander_name":"Testkommandant","editor_name":"Testbearbeiter","payment_reference":"Test {year} {invoice}"},"organization":{"organization":"Musterfeuerwehr","address":"Musterstraße 1\nA-0000 Musterort","email":"test@example.invalid","phone":"Testnummer","iban":"AT00 TEST","bic":"TEST"}}
+    assert call(a.api_invoice_layout_put,{"layout":{"logo":"data:image/svg+xml;base64,abc"}})[1]==400
+    assert ok(a.api_invoice_layout_put,invoice_config).body["layout"]["use_signature"]
+    assert ok(a.api_invoice_layout_get).body["layout"]["logo"]==img
+    assert call(a.api_invoice_layout_put,{"layout":{"use_signature":"yes"}})[1]==400
+    assert ok(a.api_invoice_layout_get).body["layout"]["use_signature"]
+    req.args=Args(year=str(year))
+    assert ok(a.api_invoice_number,None,sid).body["invoice_number"]==number
+    rendered=ok(a.api_sponsor_invoice,None,sid).body
+    assert "A4" in rendered and "Musterfeuerwehr" in rendered and "AT00 TEST" in rendered
+    assert "Unterschrift des Kommandanten" in rendered and "2027-001" in rendered
+    test_invoice=ok(a.api_sponsor_create,{"year":year,"company":"Muster <Firma>","package":"Silber","invoice_salutation":"Liebe Testperson","address":"Teststraße 2"}).body["id"]
+    ok(a.api_invoice_number,None,test_invoice)
+    rendered=ok(a.api_sponsor_invoice,None,test_invoice).body
+    assert "Liebe Testperson," in rendered and "Muster &lt;Firma&gt;" in rendered
+    if a.invoice_pdf_available():
+        assert ok(a.api_sponsor_invoice_pdf,None,test_invoice).body.startswith(b"%PDF-")
+    old_cookies=req.cookies;req.cookies={}
+    assert call(a.api_invoice_layout_get)[1]==401
+    assert call(a.api_sponsor_invoice,None,test_invoice)[1]==401
+    req.cookies=old_cookies
+    print("OK: Private Rechnungsvorlage, Bildvalidierung, Rechnungsanrede, Druckansicht/PDF und bestehende Rechnungsnummer.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.2.0" and len(system["history"])==7
+    assert system["installed"]=="2.3.0" and len(system["history"])==8
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.2.1","released_at":"2026-12-29","history":[{"version":"2.2.1","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.3.1","released_at":"2026-12-29","history":[{"version":"2.3.1","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.2.1"
+    assert remote["update_available"] and remote["latest"]=="2.3.1"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.2.0"
+    assert offline["check_error"] and offline["installed"]=="2.3.0"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

@@ -1,4 +1,4 @@
-# FF Niederndorf – Sponsoring & Spenden, Version 2.3.1
+# FF Niederndorf – Sponsoring & Spenden, Version 2.3.2
 
 Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
 Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
@@ -21,29 +21,18 @@ aus der bestehenden ffndf-App übernommen. Beträge und Werbeleistungen lassen s
 
 ## Installation (Raspberry Pi OS / Debian, systemd)
 
-1. Dieses ZIP auf dem Pi unter einem neuen Verzeichnis entpacken.
-2. Als Benutzer kaindl per SSH in das entpackte Verzeichnis wechseln und `bash install.sh` ausführen.
+1. Das Installationspaket in einem eigenen Verzeichnis entpacken.
+2. Als normaler Benutzer in dieses Verzeichnis wechseln und `bash install.sh` ausführen.
    Das Skript benötigt sudo nur für systemd, nicht für die App-Daten.
    Es setzt systemweit verfügbares Flask und Waitress voraus. Die vorhandene
    LagerPilot-/Mein-Zuhause-Installation wird nicht geändert.
-3. Der Dienst verwendet ausschließlich 127.0.0.1:8081 und sichere HTTPS-Cookies.
-   Vor Einrichtung des externen Zugangs die bestehende Konfiguration prüfen:
-   `sudo tailscale serve status`. Ist 8443 unbenutzt, lässt sich die App im
-   Tailnet separat bereitstellen:
-   `sudo tailscale serve --bg --https=8443 http://127.0.0.1:8081`.
-   Kein Funnel, keine Router-Portfreigabe. Die bisherige Tailscale-URL auf Port 443
-   bleibt unverändert. Falls Port 8443 schon genutzt wird, nicht überschreiben;
-   stattdessen einen freien HTTPS-Port wählen.
-4. Bei gleichbleibendem Hostnamen ist die vorgesehene URL
-   https://lagersystem.taild971f1.ts.net:8443/ (erst nach erfolgreicher Einrichtung).
-5. Einrichtungscode direkt auf dem Pi anzeigen:
-   `grep '^REGISTRATION_CODE=' ~/ffndf-pi/.env`.
-   Auf „Konto anlegen“ eigenes Konto erstellen (min. 12 Zeichen Passwort).
-   Den Code vertraulich halten, nicht in Chat, GitHub oder E-Mail kopieren.
-   Er bleibt für die Anlage des zweiten Kontos gültig. Ist keine weitere
-   Registrierung gewünscht, kann REGISTRATION_CODE in .env leer gesetzt und
-   der Dienst neu gestartet werden.
-6. In Einstellungen Organisationsanschrift, Bankverbindung, Rechnungshinweis
+3. Der App-Dienst ist nur lokal gebunden und verwendet sichere HTTPS-Cookies.
+   Für den Zugriff einen privaten, authentifizierten HTTPS-Zugang einrichten,
+   ohne bestehende Dienste zu überschreiben.
+4. Einen neuen Benutzer mit dem lokal gespeicherten Einrichtungscode anlegen
+   (min. 12 Zeichen Passwort). Den Code und die konkrete Serveradresse
+   vertraulich behandeln. Keine Zugangsdaten in GitHub speichern.
+5. In Einstellungen Organisationsanschrift, Bankverbindung, Rechnungshinweis
    sowie Zahlungsziel kontrollieren und eintragen.
 
 ## Rechnungen im Feuerwehr-Briefdesign
@@ -62,6 +51,13 @@ hochladen. Eine Unterschrift nur mit entsprechender Freigabe aktivieren.
 Absender, Bankdaten, Kontakt und Zahlungsbedingungen vor der Verwendung prüfen.
 
 Im Sponsor die optionale Rechnungsanrede eintragen und die Rechnung öffnen.
+Die Vorschau öffnet innerhalb der App mit einem Schließen-X oben rechts.
+PDF speichern oder bei fehlendem PDF-Paket die HTML-Druckansicht verwenden.
+Unter Einstellungen → Organisation & Rechnungen den Umsatzsteuerhinweis
+prüfen und bei Bedarf anpassen. Standardmäßig wird die Rechnungsnummer im
+Dokument nicht angezeigt; die Anzeige lässt sich dort wieder einschalten.
+Sie bleibt intern erhalten. Ob das Ausblenden und der Umsatzsteuerhinweis im
+Einzelfall zulässig sind, muss die Organisation vor Verwendung prüfen.
 Vorhandene Rechnungsnummern werden weiterverwendet. Die Ausgabe basiert auf
 den aktuell gespeicherten Sponsordaten und der aktuellen Vorlage; ausgestellte
 Rechnungen separat archivieren. Die App sendet Rechnungen nicht automatisch.

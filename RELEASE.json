@@ -1,7 +1,17 @@
 {
-  "version": "2.2.0",
+  "version": "2.3.0",
   "released_at": "2026-12-30",
   "history": [
+    {
+      "version": "2.3.0",
+      "date": "2026-12-30",
+      "changes": [
+        "Neue A4-Sponsoringrechnung im Feuerwehr-Briefdesign: Empfänger, Ansprechpartner, Rechnungsnummer, Werbepaket, Gegenleistungen, Betrag und Bankdaten.",
+        "Private Rechnungsvorlage mit Absenderdaten, Logo, Kommandantenkontakt und optionaler Unterschrift unter Einstellungen importieren und bearbeiten.",
+        "Individuelle Rechnungsanrede pro Sponsor; direkter PDF-Download mit installiertem ReportLab und Druckansicht als Alternative.",
+        "Vorhandene Sponsoren, Zahlungen und Rechnungsnummern bleiben erhalten."
+      ]
+    },
     {
       "version": "2.2.0",
       "date": "2026-12-30",

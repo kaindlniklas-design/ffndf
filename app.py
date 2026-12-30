@@ -27,7 +27,7 @@ app.config["MAX_CONTENT_LENGTH"] = LOGO_MAX_BYTES + JSON_MAX_BYTES
 app.config["MAX_FORM_MEMORY_SIZE"] = JSON_MAX_BYTES
 DB_PATH = Path(os.environ.get("FFNDF_DB", str(Path(__file__).parent / "data" / "ffndf.sqlite3"))).resolve()
 
-APP_VERSION = "2.3.4"
+APP_VERSION = "2.3.5"
 OLD_TAX_NOTE = "Für diese Leistung besteht keine Umsatzsteuerpflicht. Es wird keine Umsatzsteuer verrechnet."
 DEFAULT_TAX_NOTE = ("Die Freiwillige Feuerwehr Niederndorf ist eine Körperschaft öffentlichen Rechts. "
                     "Die gegenständliche Leistung ist gemäß § 2 Abs. 3 UStG 1994 nicht umsatzsteuerbar. "
@@ -1217,7 +1217,7 @@ body{{margin:0;color:#111;background:#edf0f3;font-family:Calibri,Carlito,"Arial"
 .position-table td{{padding:4mm 2mm;vertical-align:top}}
 .position-table td:first-child{{font-weight:bold}}
 .position-table td:nth-child(2){{font-size:10pt;text-align:left}}
-.invoice-benefits{{list-style:disc;margin:0;padding:0 0 0 4mm;line-height:1.35}}
+.invoice-benefits{{list-style:disc;margin:0 0 0 9mm;padding:0 0 0 4mm;line-height:1.35}}
 .invoice-benefits li{{margin:0;padding:0;break-inside:avoid}}
 .position-table tbody tr{{height:35mm}}
 .total-row{{display:grid;grid-template-columns:43% 29% 28%;margin-top:10mm;align-items:end;break-inside:avoid}}
@@ -1236,7 +1236,7 @@ body{{margin:0;color:#111;background:#edf0f3;font-family:Calibri,Carlito,"Arial"
  .letterhead{{min-height:0;margin-bottom:12px}}.letter-logo{{width:65mm;max-width:80%;height:auto}}
  .address-row{{grid-template-columns:1fr;min-height:0;gap:12px}}.recipient{{padding-top:0}}.commander{{font-size:12px}}.commander dl{{margin:6px 0 0;grid-template-columns:85px minmax(0,1fr)}}.commander .editor{{margin-top:3px}}
  .date{{padding-right:0;margin-top:16px}}.subject{{margin-bottom:14px}}.intro{{margin-bottom:16px}}
- .position-table th{{font-size:12px}}.position-table td{{padding:10px 4px;font-size:12px}}.position-table td:nth-child(2){{font-size:12px}}
+ .position-table th{{font-size:12px}}.position-table td{{padding:10px 4px;font-size:12px}}.position-table td:nth-child(2){{font-size:12px}}.invoice-benefits{{margin-left:3px}}
  .position-table tbody tr{{height:auto}}.total-row{{margin-top:12px;grid-template-columns:20% 45% 35%}}.total-row strong{{font-size:13px}}.bank{{margin-top:20px}}.footer{{font-size:12px}}
 }}
 @media print{{
@@ -1396,7 +1396,7 @@ def invoice_pdf(s,org,layout,fest):
     # Separate paragraphs allow clean bullet alignment, hanging indents and
     # row splitting for unusually long lists in the flexible PDF version.
     benefit_style=ParagraphStyle("invoiceBenefit",fontName=normal,fontSize=10.5,leading=13,
-                                  alignment=TA_LEFT,leftIndent=10,bulletIndent=0,
+                                  alignment=TA_LEFT,leftIndent=35,bulletIndent=25,
                                   firstLineIndent=0,spaceBefore=0,spaceAfter=0,
                                   splitLongWords=True,textColor=colors.black)
     benefit_paragraphs=[Paragraph(esc(x),benefit_style,bulletText="•") for x in benefits]

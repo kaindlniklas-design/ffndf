@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 if [[ $(id -u) == 0 ]]; then
-    echo "Bitte als normaler Benutzer (z.B. kaindl) ausführen, nicht mit sudo."; exit 1
+    echo "Bitte als normaler Benutzer ausführen, nicht mit sudo."; exit 1
 fi
 SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 APP="$HOME/ffndf-pi"
@@ -114,7 +114,7 @@ sudo systemctl enable ffndf.service ffndf-backup.timer
 sudo systemctl restart ffndf.service
 sudo systemctl start ffndf-backup.timer
 for i in {1..20}; do
-    if "$PYTHON" -c 'import urllib.request,json; d=json.load(urllib.request.urlopen("http://127.0.0.1:8081/health",timeout=1));assert d["ok"] and d["version"]=="2.3.1"' 2>/dev/null;then
+    if "$PYTHON" -c 'import urllib.request,json; d=json.load(urllib.request.urlopen("http://127.0.0.1:8081/health",timeout=1));assert d["ok"] and d["version"]=="2.3.2"' 2>/dev/null;then
         echo "FFNDf läuft auf 127.0.0.1:8081."
         echo "Für HTTPS: zuerst sudo tailscale serve status prüfen. Nur wenn 8443 frei ist:"
         echo "sudo tailscale serve --bg --https=8443 http://127.0.0.1:8081"

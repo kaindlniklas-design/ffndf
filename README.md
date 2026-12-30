@@ -1,4 +1,4 @@
-# FF Niederndorf – Sponsoring & Spenden, Version 2.3.6
+# FF Niederndorf – Sponsoring & Spenden, Version 2.3.7
 
 Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
 Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
@@ -49,6 +49,8 @@ Unterschrift (JPG/PNG, maximal 300 KB pro Bild) verbleiben in der lokalen
 SQLite-Datenbank und werden mitgesichert; keine privaten Vorlagen in GitHub
 hochladen. Eine Unterschrift nur mit entsprechender Freigabe aktivieren.
 Absender, Bankdaten, Kontakt und Zahlungsbedingungen vor der Verwendung prüfen.
+Die Rechnung zeigt IBAN/BIC sowie Verwendungszweck/Fälligkeit in zwei Spalten.
+Darunter steht der gespeicherte Steuerhinweis separat und in kleinerer Schrift.
 
 Im Sponsor die optionale Rechnungsanrede sowie bei Bedarf den Adresszusatz eintragen und die Rechnung öffnen.
 Der Adresszusatz steht als separate Zeile vor der Straßenadresse und wird bei der Jahresübernahme und beim CSV-Export berücksichtigt.

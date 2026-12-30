@@ -266,6 +266,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "Liebe Testperson," in rendered and "Muster &lt;Firma&gt;" in rendered
     assert "<li>Logo &amp; Website</li>" in rendered
     assert "Muster &lt;Firma&gt;<br>Abteilung &lt;Test&gt;<br>Teststraße 2" in rendered
+    bank=rendered.split('<section class="bank">',1)[1].split('</section>',1)[0]
+    assert '<div class="bank-details">' in bank and '<p class="bank-tax">' in bank
+    assert bank.index("IBAN:")<bank.index("BIC:")<bank.index("Verwendungszweck:")<bank.index("Fällig am:")<bank.index('class="bank-tax"')
+
     if a.invoice_pdf_available():
         assert ok(a.api_sponsor_invoice_pdf,None,test_invoice).body.startswith(b"%PDF-")
     # Prepared PDF: synthetic background, no personal data. Metadata must
@@ -297,6 +301,8 @@ with tempfile.TemporaryDirectory() as tmp:
         for benefit in invoice_benefits:
             assert any(line.strip().endswith(benefit) for line in extracted.splitlines()),benefit
         assert "nicht umsatzsteuerbar" in " ".join(extracted.split()) and "keine Umsatzsteuer ausgewiesen" in " ".join(extracted.split())
+        assert extracted.index("IBAN:")<extracted.index("BIC:")<extracted.index("Verwendungszweck:")<extracted.index("Fällig am:")<extracted.index("nicht umsatzsteuerbar")
+
         assert "2027-002" not in extracted
         assert "/FFNDfTemplate" not in pdf.metadata
         assert ok(a.api_sponsor_invoice,None,test_invoice).body.startswith(b"%PDF-")
@@ -320,19 +326,19 @@ with tempfile.TemporaryDirectory() as tmp:
     print("OK: Private Rechnungsvorlage, Bildvalidierung, Rechnungsanrede, Druckansicht/PDF und bestehende Rechnungsnummer.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.3.6" and len(system["history"])==14
+    assert system["installed"]=="2.3.7" and len(system["history"])==15
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.3.7","released_at":"2026-12-29","history":[{"version":"2.3.7","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.3.8","released_at":"2026-12-29","history":[{"version":"2.3.8","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.3.7"
+    assert remote["update_available"] and remote["latest"]=="2.3.8"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.3.6"
+    assert offline["check_error"] and offline["installed"]=="2.3.7"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

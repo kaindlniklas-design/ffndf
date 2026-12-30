@@ -1,7 +1,15 @@
 {
-  "version": "2.3.6",
+  "version": "2.3.7",
   "released_at": "2026-12-30",
   "history": [
+    {
+      "version": "2.3.7",
+      "date": "2026-12-30",
+      "changes": [
+        "Kompakter Rechnungsschluss: IBAN und BIC sowie Verwendungszweck und Fälligkeit nebeneinander; Kontoinhaber in eigener Zeile. Umsatzsteuerhinweis darunter separat, in etwas kleinerer Schrift.",
+        "Gilt für PDF und HTML-Druckansicht; Bankdaten, Zahlungsbedingungen und gespeicherter Steuerhinweis bleiben unverändert."
+      ]
+    },
     {
       "version": "2.3.6",
       "date": "2026-12-30",

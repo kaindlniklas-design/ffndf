@@ -1,7 +1,16 @@
 {
-  "version": "2.3.5",
+  "version": "2.3.6",
   "released_at": "2026-12-30",
   "history": [
+    {
+      "version": "2.3.6",
+      "date": "2026-12-30",
+      "changes": [
+        "Optionaler Adresszusatz pro Sponsor; erscheint im Empfängerblock der Rechnung und Zahlungsbestätigung, in den Kontaktdetails, im CSV-Export und wird bei Jahresübernahme mitgeführt.",
+        "Zusatzleistungen über einen kompakten Eingabedialog hinzufügen; der Sponsorendialog bleibt geöffnet und die Vereinbarung wird mit dem Sponsor gespeichert.",
+        "Datum des letzten Zahlungseingangs verständlicher beschriftet und erklärt. Bestehende Zahlungslogik unverändert."
+      ]
+    },
     {
       "version": "2.3.5",
       "date": "2026-12-30",

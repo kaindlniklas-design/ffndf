@@ -27,7 +27,7 @@ app.config["MAX_CONTENT_LENGTH"] = LOGO_MAX_BYTES + JSON_MAX_BYTES
 app.config["MAX_FORM_MEMORY_SIZE"] = JSON_MAX_BYTES
 DB_PATH = Path(os.environ.get("FFNDF_DB", str(Path(__file__).parent / "data" / "ffndf.sqlite3"))).resolve()
 
-APP_VERSION = "2.3.6"
+APP_VERSION = "2.3.7"
 OLD_TAX_NOTE = "Für diese Leistung besteht keine Umsatzsteuerpflicht. Es wird keine Umsatzsteuer verrechnet."
 DEFAULT_TAX_NOTE = ("Die Freiwillige Feuerwehr Niederndorf ist eine Körperschaft öffentlichen Rechts. "
                     "Die gegenständliche Leistung ist gemäß § 2 Abs. 3 UStG 1994 nicht umsatzsteuerbar. "
@@ -1194,9 +1194,8 @@ def invoice_html(s,org,layout,fest,embedded=False):
     account_holder=layout.get("account_holder") or org.get("organization")
     ref=invoice_payment_reference(s,org,layout)
     # The editable organization setting controls the wording on the document.
-    extras=f'<p class="extra">{lines(invoice_tax_note(org))}</p>'
-    if s.get("due_date"):
-        extras+=f'<p class="extra"><b>Fällig am:</b> {esc(invoice_date_de(s["due_date"]))}</p>'
+    due_html=f'<p><b>Fällig am:</b> {esc(invoice_date_de(s["due_date"]))}</p>' if s.get("due_date") else ""
+    tax_html=f'<p class="bank-tax">{lines(invoice_tax_note(org))}</p>'
     address_footer=invoice_footer_address(org.get("address"))
     footer1=" – ".join(x for x in (address_footer,("Tel "+org["phone"]) if org.get("phone") else "") if x)
     footer2=" · ".join(x for x in (("e-mail: "+org["email"]) if org.get("email") else "",("web: "+layout["website"]) if layout.get("website") else "") if x)
@@ -1240,8 +1239,11 @@ body{{margin:0;color:#111;background:#edf0f3;font-family:Calibri,Carlito,"Arial"
 .signature-space{{height:20mm;display:flex;align-items:center}}
 .signature-image{{width:49mm;height:18mm;object-fit:contain;object-position:left center;display:block}}
 .signer{{font-weight:bold;margin:0}}
-.bank{{margin-top:9mm;break-inside:avoid;line-height:1.5}}
-.bank p{{margin:0}}.extra{{font-size:9pt;margin:1mm 0 0}}
+.bank{{margin-top:6mm;break-inside:avoid;line-height:1.25}}
+.bank p{{margin:0}}
+.bank-details{{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:0 4mm;align-items:start}}
+.bank .bank-tax{{font-size:9pt;line-height:1.25;margin:1.8mm 0 0}}
+
 .footer{{margin-top:auto;text-align:center;font-size:10pt;padding-top:8mm;line-height:1.4}}
 .footer p{{margin:0}}
 @media screen and (max-width:800px){{
@@ -1250,7 +1252,7 @@ body{{margin:0;color:#111;background:#edf0f3;font-family:Calibri,Carlito,"Arial"
  .address-row{{grid-template-columns:1fr;min-height:0;gap:12px}}.recipient{{padding-top:0}}.commander{{font-size:12px}}.commander dl{{margin:6px 0 0;grid-template-columns:85px minmax(0,1fr)}}.commander .editor{{margin-top:3px}}
  .date{{padding-right:0;margin-top:16px}}.subject{{margin-bottom:14px}}.intro{{margin-bottom:16px}}
  .position-table th{{font-size:12px}}.position-table td{{padding:10px 4px;font-size:12px}}.position-table td:nth-child(2){{font-size:12px}}.invoice-benefits{{margin-left:3px}}
- .position-table tbody tr{{height:auto}}.total-row{{margin-top:12px;grid-template-columns:20% 45% 35%}}.total-row strong{{font-size:13px}}.bank{{margin-top:20px}}.footer{{font-size:12px}}
+ .position-table tbody tr{{height:auto}}.total-row{{margin-top:12px;grid-template-columns:20% 45% 35%}}.total-row strong{{font-size:13px}}.bank{{margin-top:16px}}.bank-details{{grid-template-columns:1fr;gap:2px}}.bank .bank-tax{{font-size:12px;line-height:1.3}}.footer{{font-size:12px}}
 }}
 @media print{{
  body{{background:#fff}}.actions{{display:none!important}}.sheet{{width:210mm;min-height:296.5mm;margin:0;padding:20mm 20mm 8mm;box-shadow:none}}
@@ -1269,7 +1271,7 @@ body{{margin:0;color:#111;background:#edf0f3;font-family:Calibri,Carlito,"Arial"
 <tbody><tr><td>Werbepaket {esc(str(s.get("package") or "").upper())}</td><td>{benefit_list}</td><td>{amount}</td></tr></tbody></table>
 <div class="total-row"><strong>Gesamtsumme:</strong><strong>{amount}</strong></div>
 <section class="signoff"><div class="signature-space">{signature}</div>{f'<p class="signer">{esc(commander)}</p>' if commander else '<p class="signer">Kommandant</p>'}</section>
-<section class="bank"><p><b>Bankdaten:</b></p><p>{esc(account_holder)}</p><p><b>IBAN:</b> {esc(org.get("iban"))}</p><p><b>BIC:</b> {esc(org.get("bic"))}</p><p><b>Verwendungszweck:</b> {esc(ref)}</p>{extras}</section>
+<section class="bank"><p><b>Bankdaten:</b></p><p>{esc(account_holder)}</p><div class="bank-details"><p><b>IBAN:</b> {esc(org.get("iban"))}</p><p><b>BIC:</b> {esc(org.get("bic"))}</p><p><b>Verwendungszweck:</b> {esc(ref)}</p>{due_html}</div>{tax_html}</section>
 <footer class="footer"><p>{esc(footer1)}</p><p>{esc(footer2)}</p></footer>
 </main></body></html>'''
 
@@ -1385,9 +1387,7 @@ def invoice_pdf(s,org,layout,fest):
     intro="im Namen der "+esc(invoice_organization_genitive(org["organization"]))+" bedanke ich mich sehr herzlich für die Unterstützung im Zuge unseres Feuerwehrfestes und bitte um Überweisung folgender Positionen:"
     account=layout.get("account_holder") or org.get("organization")
     ref=invoice_payment_reference(s,org,layout)
-    bank_markup="<b>Bankdaten:</b><br/>"+esc(account)+"<br/><b>IBAN:</b> "+esc(org.get("iban"))+"<br/><b>BIC:</b> "+esc(org.get("bic"))+"<br/><b>Verwendungszweck:</b> "+esc(ref)
-    bank_markup+="<br/>"+esc(invoice_tax_note(org))
-    if s.get("due_date"):bank_markup+="<br/><b>Fällig am:</b> "+esc(invoice_date_de(s["due_date"]))
+    bank_due="<b>Fällig am:</b> "+esc(invoice_date_de(s["due_date"])) if s.get("due_date") else ""
     footer1=" – ".join(x for x in (invoice_footer_address(org.get("address")),("Tel "+org["phone"]) if org.get("phone") else "") if x)
     footer2=" · ".join(x for x in (("e-mail: "+org["email"]) if org.get("email") else "",("web: "+layout["website"]) if layout.get("website") else "") if x)
     def footer(c,_doc=None):
@@ -1418,7 +1418,20 @@ def invoice_pdf(s,org,layout,fest):
          benefit_paragraphs,para(esc(amount),11,False,TA_CENTER)]
     total1=para("Gesamtsumme:",11,True,TA_CENTER);total2=para(esc(amount),11,True,TA_CENTER)
     signer=para(esc(commander or "Kommandant"),11,True)
-    bank=para(bank_markup,10.5,leading=13)
+    # Compact bank block: account holder spans the page, followed by two aligned
+    # columns. The editable tax note remains a full-width, separate paragraph.
+    def bank_line(text):return para(text,10.5,leading=12.5)
+    bank_details=Table([
+        [bank_line("<b>Bankdaten:</b>"),""],
+        [bank_line(esc(account)),""],
+        [bank_line("<b>IBAN:</b> "+esc(org.get("iban"))),bank_line("<b>BIC:</b> "+esc(org.get("bic")))],
+        [bank_line("<b>Verwendungszweck:</b> "+esc(ref)),bank_line(bank_due) if bank_due else ""],
+    ],colWidths=[body_w*.60,body_w*.40],hAlign="LEFT",splitByRow=1,splitInRow=1,
+      style=TableStyle([("SPAN",(0,0),(1,0)),("SPAN",(0,1),(1,1)),
+        ("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),0),
+        ("RIGHTPADDING",(0,0),(-1,-1),0),("TOPPADDING",(0,0),(-1,-1),0),
+        ("BOTTOMPADDING",(0,0),(-1,-1),0),("RIGHTPADDING",(0,2),(0,3),12)]))
+    bank_parts=[bank_details,Spacer(1,5),para(esc(invoice_tax_note(org)),9,leading=11)]
     def height(p,w):return p.wrap(w,10000)[1]
     cmd_bottom=164+height(cmd_title,206)+14
     cmd_positions=[]
@@ -1439,10 +1452,10 @@ def invoice_pdf(s,org,layout,fest):
     total_top=max(570,content_top+row_h+23)
     signature_top=total_top+18
     sign_top=signature_top+56
-    bank_top=max(687,sign_top+height(signer,body_w)+26)
-    bank_h=height(bank,body_w)
+    bank_top=max(678,sign_top+height(signer,body_w)+18)
+    bank_h=sum(height(part,body_w) for part in bank_parts)
     # When extra payment/tax terms are present, recover unused vertical space before switching pages.
-    if bank_top+bank_h>780 and bank_top>=687:
+    if bank_top+bank_h>780:
         available=max(0,bank_top-(sign_top+height(signer,body_w)+10))
         bank_top-=min(available,bank_top+bank_h-780)
     footer_h=height(para(esc(footer1),10,align=TA_CENTER),body_w)+height(para(esc(footer2),10,align=TA_CENTER),body_w)
@@ -1481,7 +1494,9 @@ def invoice_pdf(s,org,layout,fest):
                 cv.drawImage(ImageReader(asset("signature")),56.3,H-signature_top-50.2,width=139.1,height=50.2,preserveAspectRatio=True,anchor="sw",mask="auto")
             draw(signer,left,sign_top,body_w)
             footer(cv)
-        draw(bank,left,bank_top,body_w)
+        top=bank_top
+        for part in bank_parts:
+            top+=draw(part,left,top,body_w)
         cv.showPage();cv.save()
         return merge_invoice_background(buf.getvalue(),background,subject,str(org["organization"])) if use_background else buf.getvalue()
     # Long addresses or many agreed benefits flow to further pages instead of being clipped.
@@ -1505,7 +1520,12 @@ def invoice_pdf(s,org,layout,fest):
     if layout.get("use_signature") and layout.get("signature"):
         im=Image(asset("signature"),width=139.1,height=50.2,kind="proportional");im.hAlign="LEFT";sign.append(im)
     else:sign.append(Spacer(1,45))
-    sign.append(signer);flow.append(KeepTogether(sign));flow.extend([Spacer(1,22),bank])
+    sign.append(signer);flow.append(KeepTogether(sign));flow.append(Spacer(1,18))
+    # Keep ordinary payment details together; very long custom tax notes may flow.
+    if bank_h<200:
+        flow.append(KeepTogether(bank_parts))
+    else:
+        flow.extend(bank_parts)
     doc.build(flow,onFirstPage=footer,onLaterPages=footer)
     return buf.getvalue()
 

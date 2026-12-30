@@ -1,4 +1,4 @@
-# FF Niederndorf – Sponsoring & Spenden, Version 2.3.0
+# FF Niederndorf – Sponsoring & Spenden, Version 2.3.1
 
 Eigenständige Anwendung auf dem Raspberry Pi, parallel zu Mein Zuhause (vormals LagerPilot).
 Die Paketdaten Bronze 125 €, Silber 150 €, Gold 300 € und Leistungen wurden
@@ -49,7 +49,13 @@ aus der bestehenden ffndf-App übernommen. Beträge und Werbeleistungen lassen s
 ## Rechnungen im Feuerwehr-Briefdesign
 
 Unter Einstellungen → Rechnungsvorlage kann ein Administrator eine private
-JSON-Vorlage importieren oder die Daten und Bilder manuell ergänzen. Logo und
+JSON-Vorlage oder eine speziell vorbereitete, leere A4-PDF-Vorlage importieren
+oder die Daten und Bilder manuell ergänzen.
+Die PDF enthält nur die festen Bestandteile und hinterlegte private FFNDf-
+Vorlageneinstellungen. Eine beliebige ausgefüllte Rechnung ist keine Vorlage.
+Bei PDF-Import bleiben die festen Bestandteile unverändert; für Änderungen
+die PDF-Vorlage entfernen und gegebenenfalls ersetzen. Bei längeren Rechnungen
+wird das flexible Layout mit den importierten Bildern verwendet. Logo und
 Unterschrift (JPG/PNG, maximal 300 KB pro Bild) verbleiben in der lokalen
 SQLite-Datenbank und werden mitgesichert; keine privaten Vorlagen in GitHub
 hochladen. Eine Unterschrift nur mit entsprechender Freigabe aktivieren.
@@ -63,7 +69,7 @@ Rechnungen separat archivieren. Die App sendet Rechnungen nicht automatisch.
 Für den direkten A4-PDF-Download auf dem Pi optional die Systempakete installieren:
 
 ```bash
-sudo apt-get install -y python3-reportlab fonts-crosextra-carlito
+sudo apt-get install -y python3-reportlab python3-pypdf fonts-crosextra-carlito
 ```
 
 Ohne ReportLab steht die A4-Druckansicht bereit. Carlito ähnelt der metrischen

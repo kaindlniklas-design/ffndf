@@ -1,7 +1,16 @@
 {
-  "version": "2.3.1",
+  "version": "2.3.2",
   "released_at": "2026-12-30",
   "history": [
+    {
+      "version": "2.3.2",
+      "date": "2026-12-30",
+      "changes": [
+        "Rechnung öffnet in einer Vorschau innerhalb der App mit dauerhaft sichtbarem Schließen-X, PDF-Download und Druckalternative.",
+        "Rechnungsnummer standardmäßig im Dokument ausgeblendet; optional in den Organisationseinstellungen wieder anzeigen. Interne Rechnungszuordnung bleibt bestehen.",
+        "Bearbeitbarer Umsatzsteuerhinweis standardmäßig auf Rechnungen ergänzt; vorhandene eigene Hinweise bleiben erhalten."
+      ]
+    },
     {
       "version": "2.3.1",
       "date": "2026-12-30",

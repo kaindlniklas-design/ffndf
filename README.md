@@ -179,3 +179,9 @@ Sponsoringübersicht: automatische Darstellung im Stil der Originalvorlage oder 
 - Mengenprüfung für Einsatzpositionen korrigiert (ganze Mengen, Dezimalmengen bei Verbrauchsmaterial).
 - Dreizeilige mobile Navigation, zentrierte Buttontexte ohne Umbruch, Dialoge ohne horizontales Verschieben.
 - Zahlungs-QR mit ursprünglichem Geldbetrag auch bei bezahlten Rechnungen; archivierte PDFs bleiben unverändert.
+
+## 2.5.3 – Einsatzrechnungsvorschau und kompakte Erfassung
+
+- A4-Vorschau für gespeicherte kostenpflichtige Entwürfe und freigegebene Einsatzrechnungen.
+- Einklappbare Tarifpositionen, Entwurfskachel mit Betrag und Anzahl, umrandete Navigation.
+- Updateprüfung mit Cache-Buster.

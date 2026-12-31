@@ -522,6 +522,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert amount("D.1",quantity="1.5",manual_rate="10",note="Beleg")==a.Decimal("15.00")
     p={"incident_date":"2026-07-01","incident_number":"TEST-2026-01","description":"Muster Testeinsatz","location":"Musterort","recipient":"Test Firma","address":"Musterstraße 1","email":"test@example.invalid","legal_reason":"Test Tarifprüfung","reviewed":True,"chargeable":"yes","lines":[{"code":"1.01","quantity":2,"minutes":61},{"code":"2.04","quantity":1,"minutes":61},{"code":"4.01","quantity":1,"minutes":61,"included":True}]}
     calc=ok(a.api_incident_calc,p).body["payload"];assert calc["total"]=="297.90",calc
+    line=ok(a.api_incident_line_preview,{"incident_date":"2026-07-01","line":{"code":"1.01","quantity":10,"minutes":60}}).body["line"]
+    assert line["amount"]=="344.00"
+    assert call(a.api_incident_line_preview,{"incident_date":"2026-07-01","line":{"code":"1.01","quantity":0,"minutes":60}})[1]==400
     iid=ok(a.api_incident_save,p).body["id"]
     assert call(a.api_incident_issue,{"confirmed":True},iid)[1]==409
     ok(a.api_tariff_approve,{"confirmed":True},tariff["id"])
@@ -542,12 +545,20 @@ with tempfile.TemporaryDirectory() as tmp:
         draft_pdf=ok(a.api_incident_pdf,None,iid).body
         draft_words=" ".join(page.extract_text() for page in PdfReader(io.BytesIO(draft_pdf)).pages)
         assert "ENTWURF" in draft_words and raika in draft_words and synthetic not in draft_words
+        if a.invoice_preview_available():
+            preview=ok(a.api_incident_invoice_preview,None,iid,1)
+            assert preview.body.startswith(b"\xff\xd8") and preview.headers["X-FFNDF-Page-Count"]=="1"
+            assert call(a.api_incident_invoice_preview,None,iid,2)[1]==404
+            assert ok(a.api_incidents).body["incidents"][0]["status"]=="Entwurf"
         ok(a.api_incident_issue,{"confirmed":True},iid)
         frozen=ok(a.api_incident_pdf,None,iid).body
         assert frozen.startswith(b"%PDF")
         frozen_words=" ".join(page.extract_text() for page in PdfReader(io.BytesIO(frozen)).pages)
         assert raika in frozen_words and synthetic not in frozen_words and "Zusatzinfo" in frozen_words and "Betreff:" in frozen_words
         assert len(PdfReader(io.BytesIO(frozen)).pages)==1
+        if a.invoice_preview_available():
+            assert ok(a.api_incident_invoice_preview,None,iid,1).body.startswith(b"\xff\xd8")
+            assert ok(a.api_incident_pdf,None,iid).body==frozen
         with a.db_connect() as conn:
             incident=conn.execute("SELECT * FROM incident_bills WHERE id=?",(iid,)).fetchone()
             payload=json.loads(incident["payload"])
@@ -595,19 +606,19 @@ with tempfile.TemporaryDirectory() as tmp:
     print("OK: 2.5.0 Einsatzverrechnung, Tarifberechnung, Freigabe, unveränderliches PDF, Zahlung, Archiv und eigener PDF-Upload.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.5.2" and len(system["history"])==21
+    assert system["installed"]=="2.5.3" and len(system["history"])==22
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.5.3","released_at":"2026-12-31","history":[{"version":"2.5.3","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.5.4","released_at":"2026-12-31","history":[{"version":"2.5.4","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.5.3"
+    assert remote["update_available"] and remote["latest"]=="2.5.4"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.5.2"
+    assert offline["check_error"] and offline["installed"]=="2.5.3"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

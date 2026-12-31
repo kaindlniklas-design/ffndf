@@ -1,7 +1,17 @@
 {
-  "version": "2.5.2",
+  "version": "2.5.3",
   "released_at": "2026-12-31",
   "history": [
+    {
+      "version": "2.5.3",
+      "date": "2026-12-31",
+      "changes": [
+        "Einsatzverrechnung: ganzseitige A4-Rechnungsvorschau für gespeicherte kostenpflichtige Entwürfe und freigegebene Rechnungen, mit PDF-Download und E-Mail für freigegebene Rechnungen.",
+        "Tarifpositionen einzeln auf- und zuklappbar; Mengen, Einsatzdauer und serverseitig berechnete Beträge in der kompakten Übersicht.",
+        "Finanzübersicht mit Anzahl und Summe der Einsatzentwürfe, orange hervorgehoben und direkt zur Entwurfsliste verlinkt; kein Einfluss auf Geldeingänge oder offene Forderungen.",
+        "Alle Navigationsbuttons umrandet; aktiver Bereich weiterhin farbig. Updateprüfung mit Cache-Buster."
+      ]
+    },
     {
       "version": "2.5.2",
       "date": "2026-12-31",

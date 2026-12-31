@@ -1,7 +1,17 @@
 {
-  "version": "2.4.0",
+  "version": "2.5.0",
   "released_at": "2026-12-31",
   "history": [
+    {
+      "version": "2.5.0",
+      "date": "2026-12-31",
+      "changes": [
+        "FFNDF – Finanzmanagement: eigener Bereich Einsatzverrechnung mit Tarifkatalog der ÖBFV-Tarifordnung 2026, datumsbezogener Tarifversion, Kostenprüfung, Entwürfen, Freigabe und unveränderlichen Rechnungs-PDFs.",
+        "Einsatzrechnungen: Zahlungs-QR, E-Mail, Zahlungseingänge, offene Aufgaben, Jahresauswertung und ZIP-/CSV-Export. Tarifversionen und örtliche Gültigkeit in den Einstellungen verwalten.",
+        "Sponsoringübersicht automatisch im Stil der Originalvorlage; alternative, eigene PDF-Datei hochladen und freigeben. Überschriften, Leistungsbeschreibungen und Monitorzeitraum je Jahr anpassbar.",
+        "Immer nur ein Sponsor geöffnet. Pakete Bronze, Silber, Gold und Zusatz Hauptsponsor in fester Reihenfolge; Hauptsponsor-Konfiguration in den gesperrten Jahreseinstellungen."
+      ]
+    },
     {
       "version": "2.4.0",
       "date": "2026-12-31",

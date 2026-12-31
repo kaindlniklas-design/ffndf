@@ -160,3 +160,9 @@ gestartet, Mein Zuhause bleibt unberührt.
 - Unter Einstellungen Rechnungen des ausgewählten Jahres als ZIP exportieren. Archivierte PDFs bleiben unverändert; ältere Rechnungen ohne gespeichertes PDF werden aus aktuellen Daten rekonstruiert und gesondert gekennzeichnet. Die ZIP-Datei selbst auf dem Feuerwehr-NAS speichern.
 - App-Logo wird aus der lokal gespeicherten Rechnungsvorlage geladen und führt zur Übersicht.
 - Datenbankmigration ergänzt neue Felder und Tabellen; vorhandene Sponsoren, Zahlungen und Dokumente bleiben erhalten.
+
+## 2.5.0 – Finanzmanagement
+
+Einsatzverrechnung: Tarifkatalog 2026, Entwurf, Prüfung, Freigabe, unveränderliches PDF, E-Mail und Zahlungserfassung. Vor der ersten Freigabe muss ein Administrator in Einstellungen die örtliche Anwendbarkeit der Tarifordnung ausdrücklich bestätigen. Die Kostenpflicht und Rechtsgrundlage sind je Einsatz zu dokumentieren; die App entscheidet dies nicht automatisch. Neue Tarife als Version anlegen. Entwürfe können geändert werden; freigegebene Rechnungen nicht. Jahresauswertung und PDF-ZIP stehen zur Verfügung.
+
+Sponsoringübersicht: automatische Darstellung im Stil der Originalvorlage oder fertiges PDF privat hochladen. Das gespeicherte PDF wird nach Kontrolle freigegeben; alle Jahresdaten sind dann gesperrt. Die genauen Jahresdetails der Werbeleistungen bitte in Fest & Sponsoring pflegen.

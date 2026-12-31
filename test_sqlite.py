@@ -501,21 +501,73 @@ with tempfile.TemporaryDirectory() as tmp:
             (out/"main-sponsor-demo.pdf").write_bytes(pdf2)
             (out/"overview-demo.pdf").write_bytes(pdf)
     print("OK: 2.4.0 Hauptsponsor, Naturalvergütung, Barzahlung, Zahlungsbestätigung, QR, PDF-Archiv, Freigabe und unveränderter E-Mail-Anhang.")
+    # 2.5.0: tariff rates, rounding, 12h periods, excluded equipment, draft and immutable final PDF.
+    req.args=Args(date="2026-01-01")
+    tariff=ok(a.api_tariffs).body["tariff"]
+    assert len(tariff["items"])>100 and not tariff["approved"]
+    items={x["code"]:x for x in tariff["items"]}
+    def amount(code,minutes=60,**kwargs):
+        return a.Decimal(a.tariff_line(items[code],dict(minutes=minutes,**kwargs))["amount"])
+    assert [amount("1.01",m) for m in (1,60,61,90,91)]==list(map(a.Decimal,("34.40","34.40","51.60","51.60","68.80")))
+    assert amount("2.04",240)==a.Decimal("519.20")
+    assert amount("2.04",241)==amount("2.04",720)==a.Decimal("649.00")
+    assert amount("2.04",721)==a.Decimal("778.80")
+    assert amount("2.04",60,standby=True)==a.Decimal("77.88")
+    assert amount("3.03",1)==a.Decimal("12.50")
+    assert amount("3.03",1441)==a.Decimal("25.00")
+    assert amount("10.01",manual_rate="20",note="Nachweis")==a.Decimal("114.90")
+    assert amount("D.1",quantity="1.5",manual_rate="10",note="Beleg")==a.Decimal("15.00")
+    p={"incident_date":"2026-07-01","incident_number":"TEST-2026-01","description":"Muster Testeinsatz","location":"Musterort","recipient":"Test Firma","address":"Musterstraße 1","email":"test@example.invalid","legal_reason":"Test Tarifprüfung","reviewed":True,"chargeable":"yes","lines":[{"code":"1.01","quantity":2,"minutes":61},{"code":"2.04","quantity":1,"minutes":61},{"code":"4.01","quantity":1,"minutes":61,"included":True}]}
+    calc=ok(a.api_incident_calc,p).body["payload"];assert calc["total"]=="297.90",calc
+    iid=ok(a.api_incident_save,p).body["id"]
+    assert call(a.api_incident_issue,{"confirmed":True},iid)[1]==409
+    ok(a.api_tariff_approve,{"confirmed":True},tariff["id"])
+    req.args=Args(year="2026")
+    assert ok(a.api_incidents).body["incidents"][0]["status"]=="Entwurf"
+    if a.invoice_pdf_available():
+        with a.db_connect() as conn:conn.execute("UPDATE app_settings SET iban=? WHERE id=1",(synthetic,))
+        ok(a.api_incident_issue,{"confirmed":True},iid)
+        frozen=ok(a.api_incident_pdf,None,iid).body
+        assert frozen.startswith(b"%PDF")
+        assert call(a.api_incident_save,p,iid)[1]==409
+        assert call(a.api_incident_delete,None,iid)[1]==409
+        ok(a.api_incident_payment,{"received":"100","payment_date":"2026-07-02"},iid)
+        assert ok(a.api_incidents).body["incidents"][0]["status"]=="Teilzahlung"
+        ok(a.api_incident_payment,{"received":"297.90","payment_date":"2026-07-03"},iid)
+        assert ok(a.api_incidents).body["incidents"][0]["status"]=="Bezahlt"
+        assert ok(a.api_incident_pdf,None,iid).body==frozen
+        assert len(zipfile.ZipFile(io.BytesIO(ok(a.api_incident_zip).body)).namelist())==1
+        draft=ok(a.api_incident_mail_draft,None,iid).body["draft"]
+        ok(a.api_incident_mail,draft,iid)
+        assert list(sent[-1].iter_attachments())[0].get_payload(decode=True)==frozen
+        assert ok(a.api_incidents).body["incidents"][0]["status"]=="Bezahlt"
+        req.files={"pdf":io.BytesIO(pdf)}
+        uploaded=ok(a.api_overview_upload,None,2045).body["revision"]
+        req.files={}
+        ok(a.api_overview_release,{"revision":uploaded},2045)
+        assert call(a.api_fest_put,{"config":cfg},2045)[1]==409
+        if os.environ.get("FFNDF_TEST_PDF_DIR"):
+            (out/"incident-demo.pdf").write_bytes(frozen)
+            # Default 2026 design, with actual annual templates and test contact.
+            with a.db_connect() as conn:
+                fest=a.fest_config(conn,2026);fest.update(start_date="2026-08-01",sponsor_deadline="2026-06-19")
+            (out/"overview-2026-demo.pdf").write_bytes(a.overview_pdf(2026,fest,org,layout))
+    print("OK: 2.5.0 Einsatzverrechnung, Tarifberechnung, Freigabe, unveränderliches PDF, Zahlung, Archiv und eigener PDF-Upload.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.4.0" and len(system["history"])==18
+    assert system["installed"]=="2.5.0" and len(system["history"])==19
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.4.1","released_at":"2026-12-29","history":[{"version":"2.4.1","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.5.1","released_at":"2026-12-29","history":[{"version":"2.5.1","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.4.1"
+    assert remote["update_available"] and remote["latest"]=="2.5.1"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.4.0"
+    assert offline["check_error"] and offline["installed"]=="2.5.0"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

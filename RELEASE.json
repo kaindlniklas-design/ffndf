@@ -1,7 +1,16 @@
 {
-  "version": "2.5.0",
+  "version": "2.5.1",
   "released_at": "2026-12-31",
   "history": [
+    {
+      "version": "2.5.1",
+      "date": "2026-12-31",
+      "changes": [
+        "Getrennte Bankverbindungen: Sparkasse für Sponsoring und Spenden, Raiffeisen für Einsatzverrechnungen und weiteren Zahlungsverkehr. Einsatzfreigabe nur mit gültigem separatem Raiffeisenkonto; Zahlungs-QR verwendet dieselbe IBAN und Einsatznummer.",
+        "Einheitliches A4-Briefdesign für Einsatzrechnungen, Sponsoring-Zahlungsbestätigungen und Spendenbestätigungen: vorhandenes Feuerwehrlogo, Empfängerblock, Kommandantenangaben, Datum rechts, Betreff, Leistungstabelle, Unterschrift und Fußzeile. Einsatzpositionen mit Anzahl, Zusatzinfo und Einzel-/Gesamtbetrag.",
+        "Einsatzrechnungen bleiben nach Freigabe unverändert; vorhandene Sparkassen-Bankdaten und Sponsoringvorlage bleiben erhalten. Raiffeisenkonto einmalig unter Organisation & Rechnungen hinterlegen."
+      ]
+    },
     {
       "version": "2.5.0",
       "date": "2026-12-31",

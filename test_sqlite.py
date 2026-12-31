@@ -525,10 +525,44 @@ with tempfile.TemporaryDirectory() as tmp:
     req.args=Args(year="2026")
     assert ok(a.api_incidents).body["incidents"][0]["status"]=="Entwurf"
     if a.invoice_pdf_available():
-        with a.db_connect() as conn:conn.execute("UPDATE app_settings SET iban=? WHERE id=1",(synthetic,))
+        with a.db_connect() as conn:conn.execute("UPDATE app_settings SET iban=?,bic='TESTAT11' WHERE id=1",(synthetic,))
+        # Missing Raiffeisen never falls back to Sparkasse.
+        assert call(a.api_incident_issue,{"confirmed":True},iid)[1]==400
+        raika="AT"+str(98-int("1"*16+"102900")%97).zfill(2)+"1"*16
+        org=ok(a.api_settings_get).body["settings"]
+        assert org["iban"]==synthetic and not org["raika_iban"]
+        assert call(a.api_settings_put,{"settings":dict(org,raika_iban="AT000000000000000000")})[1]==400
+        assert call(a.api_settings_put,{"settings":dict(org,raika_iban=synthetic,raika_bic="TESTAT22")})[1]==400
+        ok(a.api_settings_put,{"settings":dict(org,raika_iban=raika,raika_bic="TESTAT22",raika_bank="Musterbank")})
+        org=ok(a.api_settings_get).body["settings"]
+        assert org["iban"]==synthetic and org["raika_iban"]==raika
+        draft_pdf=ok(a.api_incident_pdf,None,iid).body
+        draft_words=" ".join(page.extract_text() for page in PdfReader(io.BytesIO(draft_pdf)).pages)
+        assert "ENTWURF" in draft_words and raika in draft_words and synthetic not in draft_words
         ok(a.api_incident_issue,{"confirmed":True},iid)
         frozen=ok(a.api_incident_pdf,None,iid).body
         assert frozen.startswith(b"%PDF")
+        frozen_words=" ".join(page.extract_text() for page in PdfReader(io.BytesIO(frozen)).pages)
+        assert raika in frozen_words and synthetic not in frozen_words and "Zusatzinfo" in frozen_words and "Betreff:" in frozen_words
+        assert len(PdfReader(io.BytesIO(frozen)).pages)==1
+        with a.db_connect() as conn:
+            incident=conn.execute("SELECT * FROM incident_bills WHERE id=?",(iid,)).fetchone()
+            payload=json.loads(incident["payload"])
+            ps,pbank,pletter,ref=a.incident_payment_context(incident,payload,org,layout)
+        qr_payload=a.epc_payload(ps,pbank,pletter)
+        assert qr_payload.splitlines()[6]==raika and qr_payload.splitlines()[7]=="EUR297.90" and qr_payload.splitlines()[-1]==ref
+        assert a.epc_payload(row,org,layout).splitlines()[6]==synthetic
+        ok(a.api_settings_put,{"settings":dict(org,raika_bank="Geänderte Musterbank")})
+        assert ok(a.api_incident_pdf,None,iid).body==frozen
+        test_donation=ok(a.api_donation_create,{"year":2026,"donor":"Test Spendende","kind":"Geldspende","amount":100,"received_amount":50,"donation_date":"2026-06-01"}).body["id"]
+        donation_pdf=ok(a.api_donation_receipt,None,test_donation).body
+        donation_words=" ".join(page.extract_text() for page in PdfReader(io.BytesIO(donation_pdf)).pages)
+        assert "Betreff:" in donation_words and "50,00" in donation_words and "100,00" not in donation_words
+        pledge=ok(a.api_donation_create,{"year":2026,"kind":"Geldspende","amount":100}).body["id"]
+        assert call(a.api_donation_receipt,None,pledge)[1]==409
+        receipt=ok(a.api_extra_doc_pdf,None,cash,"receipt").body
+        assert "Betreff:" in " ".join(page.extract_text() for page in PdfReader(io.BytesIO(receipt)).pages)
+
         assert call(a.api_incident_save,p,iid)[1]==409
         assert call(a.api_incident_delete,None,iid)[1]==409
         ok(a.api_incident_payment,{"received":"100","payment_date":"2026-07-02"},iid)
@@ -548,6 +582,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert call(a.api_fest_put,{"config":cfg},2045)[1]==409
         if os.environ.get("FFNDF_TEST_PDF_DIR"):
             (out/"incident-demo.pdf").write_bytes(frozen)
+            (out/"donation-demo.pdf").write_bytes(donation_pdf)
+            (out/"receipt-demo.pdf").write_bytes(receipt)
             # Default 2026 design, with actual annual templates and test contact.
             with a.db_connect() as conn:
                 fest=a.fest_config(conn,2026);fest.update(start_date="2026-08-01",sponsor_deadline="2026-06-19")
@@ -555,19 +591,19 @@ with tempfile.TemporaryDirectory() as tmp:
     print("OK: 2.5.0 Einsatzverrechnung, Tarifberechnung, Freigabe, unveränderliches PDF, Zahlung, Archiv und eigener PDF-Upload.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.5.0" and len(system["history"])==19
+    assert system["installed"]=="2.5.1" and len(system["history"])==20
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.5.1","released_at":"2026-12-29","history":[{"version":"2.5.1","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.5.2","released_at":"2026-12-29","history":[{"version":"2.5.2","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.5.1"
+    assert remote["update_available"] and remote["latest"]=="2.5.2"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.5.0"
+    assert offline["check_error"] and offline["installed"]=="2.5.1"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

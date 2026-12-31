@@ -166,3 +166,10 @@ gestartet, Mein Zuhause bleibt unberührt.
 Einsatzverrechnung: Tarifkatalog 2026, Entwurf, Prüfung, Freigabe, unveränderliches PDF, E-Mail und Zahlungserfassung. Vor der ersten Freigabe muss ein Administrator in Einstellungen die örtliche Anwendbarkeit der Tarifordnung ausdrücklich bestätigen. Die Kostenpflicht und Rechtsgrundlage sind je Einsatz zu dokumentieren; die App entscheidet dies nicht automatisch. Neue Tarife als Version anlegen. Entwürfe können geändert werden; freigegebene Rechnungen nicht. Jahresauswertung und PDF-ZIP stehen zur Verfügung.
 
 Sponsoringübersicht: automatische Darstellung im Stil der Originalvorlage oder fertiges PDF privat hochladen. Das gespeicherte PDF wird nach Kontrolle freigegeben; alle Jahresdaten sind dann gesperrt. Die genauen Jahresdetails der Werbeleistungen bitte in Fest & Sponsoring pflegen.
+
+## 2.5.1 – Bankverbindungen und gemeinsame Dokumentgestaltung
+
+- Unter **Einstellungen → Organisation & Rechnungen** ist Sparkasse weiterhin das Konto für Sponsoring/Spenden. Raiffeisen erhält eigene IBAN-, BIC-, Bank- und Kontoinhaberfelder. Bankdaten bleiben lokal in SQLite; das öffentliche Repository enthält keine zusätzlichen Kontonummern aus persönlichen Vorlagen.
+- Einsatzentwürfe zeigen keine Sparkassen-Bankdaten. Die Freigabe verlangt die separate, prüfziffergültige Raiffeisen-IBAN und BIC; QR und Zahlungsblock verwenden dieses Konto. Bereits freigegebene PDFs bleiben unverändert.
+- Einsatzrechnungen und Zahlungs-/Spendenbestätigungen verwenden dieselben gespeicherten Logo-/Unterschriftbilder und Briefkopfangaben wie Sponsoringrechnungen. Empfangsbestätigungen werden nur für tatsächlich erfasste Eingänge erstellt und enthalten keinen Zahlungs-QR.
+- ‚Raiffeisen für übrigen Zahlungsverkehr‘ ist die Konto-Vorgabe; eine eigenständige Ausgabenbuchhaltung ist nicht enthalten.

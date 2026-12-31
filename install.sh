@@ -150,7 +150,7 @@ sudo systemctl enable ffndf.service ffndf-backup.timer ffndf-update.path
 sudo systemctl restart ffndf.service
 sudo systemctl start ffndf-backup.timer ffndf-update.path
 for i in {1..20}; do
-    if "$PYTHON" -c 'import urllib.request,json; d=json.load(urllib.request.urlopen("http://127.0.0.1:8081/health",timeout=1));assert d["ok"] and d["version"]=="2.3.9"' 2>/dev/null;then
+    if "$PYTHON" -c 'import urllib.request,json; d=json.load(urllib.request.urlopen("http://127.0.0.1:8081/health",timeout=1));assert d["ok"] and d["version"]=="2.4.0"' 2>/dev/null;then
         echo "FFNDf läuft auf 127.0.0.1:8081."
         echo "Für HTTPS: zuerst sudo tailscale serve status prüfen. Nur wenn 8443 frei ist:"
         echo "sudo tailscale serve --bg --https=8443 http://127.0.0.1:8081"

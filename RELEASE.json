@@ -1,7 +1,18 @@
 {
-  "version": "2.3.9",
-  "released_at": "2026-12-30",
+  "version": "2.4.0",
+  "released_at": "2026-12-31",
   "history": [
+    {
+      "version": "2.4.0",
+      "date": "2026-12-31",
+      "changes": [
+        "Jährliche Sponsoringübersicht als PDF mit Freigabe, gesperrten Jahresdaten, archivierten Revisionen und E-Mail-Anfragen mit Rückmeldefrist.",
+        "Paketnamen bearbeitbar; Naturalvergütung mit Gold-Paket und getrenntem Geldwert; exklusiver Hauptsponsor pro Festjahr mit Zusatzposition und zwei Werbeleistungen.",
+        "Bar bezahlt erfasst den offenen Geldbetrag; Aufgabe Zahlungsbestätigung senden inklusive PDF/E-Mail und Erledigung. Status Bezahlt erfasst die vollständige Zahlung nach Auswahl.",
+        "Rechnungen mit EPC/SEPA-Zahlungs-QR für offene Geldbeträge; ZIP-Rechnungsarchiv je Jahr, ältere PDFs als nachträgliche Erzeugung gekennzeichnet.",
+        "Rechnungslogo oben links verlinkt auf die Übersicht. Fehlermeldungen direkt im Sponsor-Dialog."
+      ]
+    },
     {
       "version": "2.3.9",
       "date": "2026-12-30",

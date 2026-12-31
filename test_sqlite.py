@@ -429,21 +429,93 @@ with tempfile.TemporaryDirectory() as tmp:
         assert all(x["invoice_sent_at"] is None for x in legacy.values())
     a.DB_PATH=old_db
     print("OK: Status-Ablauf, echte Zahlungssummen, Abbruch, erneute Paketzusage, Altbestand und Versandstatus.")
+    # 2.4.0: lock, approval, requests, cash receipt, exclusive main, natural non-cash.
+    req.args=Args(year="2045")
+    cfg=ok(a.api_fest_get,None,2045).body["config"]
+    cfg.update(start_date="2045-08-05",sponsor_deadline="2045-06-16",main_surcharge=200)
+    cfg["packages"]["Gold"]["label"]="Premium"
+    cfg["descriptions"]={"Festflyer":"Beispiel-Beschreibung mit Details."}
+    ok(a.api_fest_put,{"config":cfg},2045)
+    main=ok(a.api_sponsor_create,{"year":2045,"company":"Haupt Test","package":"Gold","main_sponsor":True}).body["id"]
+    assert current(main)["amount"]==500 and current(main)["main_sponsor"]
+    assert set(a.MAIN_BENEFITS).issubset(current(main)["benefits"].splitlines())
+    assert call(a.api_sponsor_create,{"year":2045,"company":"Zweiter","package":"Gold","main_sponsor":True})[1]==409
+    nat=ok(a.api_sponsor_create,{"year":2045,"company":"Natural Test","package":"Bronze","natural":True,"natural_description":"Transport"}).body["id"]
+    assert current(nat)["package"]=="Gold" and current(nat)["natural_value"]==300 and current(nat)["received_amount"]==0
+    assert ok(a.api_dashboard).body["paid"]==0 and ok(a.api_dashboard).body["open"]==500
+    cash=ok(a.api_sponsor_create,{"year":2045,"company":"Bar Test","package":"Bronze","payment_method":"bar","email":"bar@example.invalid"}).body["id"]
+    assert current(cash)["received_amount"]==125 and current(cash)["paid"] and not current(cash)["receipt_done"]
+    ok(a.api_receipt_done,None,cash)
+    assert current(cash)["receipt_done"]
+    ask=ok(a.api_sponsor_create,{"year":2045,"company":"Anfrage Test","package":"","email":"request@example.invalid","contact":"Martin Test","salutation_mode":"du"}).body["id"]
+    assert call(a.api_extra_doc_draft,None,ask,"request")[1]==409
+    if a.invoice_pdf_available():
+        gen=ok(a.api_overview_generate,None,2045).body["revision"]
+        pdf=ok(a.api_overview_pdf,None,2045,gen).body
+        assert pdf.startswith(b"%PDF")
+        with a.db_connect() as conn:
+            org=conn.execute("SELECT * FROM app_settings WHERE id=1").fetchone()
+            fest=a.fest_config(conn,2045)
+            layout=a.get_invoice_layout(conn)
+        # Generate a checksum-valid synthetic Austrian IBAN (all-zero account data).
+        synthetic="AT"+str(98-int("0"*16+"102900")%97).zfill(2)+"0"*16
+        org.update(iban=synthetic,bic="")
+        row=current(main)
+        assert a.epc_payload(row,org,layout).splitlines()[7]=="EUR500.00"
+        assert a.epc_payload(dict(row,received_amount=500),org,layout) is None
+        assert a.epc_payload(current(nat),org,layout) is None
+        ok(a.api_invoice_number,None,main)
+        row=current(main)
+        from pypdf import PdfReader
+        pdf2=a.invoice_pdf(row,org,layout,fest)
+        parsed=PdfReader(io.BytesIO(pdf2))
+        words=" ".join(page.extract_text() for page in parsed.pages)
+        assert "Zusatz Hauptsponsor" in words and "PREMIUM" in words and "Festplakat" in words and "200,00" in words and "500,00" in words
+        a.archive_invoice(row,org,pdf2)
+        import zipfile
+        assert any("Archivierte PDFs/" in x for x in zipfile.ZipFile(io.BytesIO(ok(a.api_invoice_zip).body)).namelist())
+        # Release requires exact current version/config; draft mutation is guarded.
+        stale=dict(cfg,venue="Andere Halle")
+        ok(a.api_fest_put,{"config":stale},2045)
+        assert call(a.api_overview_release,{"revision":gen},2045)[1]==409
+        gen2=ok(a.api_overview_generate,None,2045).body["revision"]
+        ok(a.api_overview_release,{"revision":gen2},2045)
+        assert call(a.api_fest_put,{"config":cfg},2045)[1]==409
+        assert ok(a.api_overview_pdf,None,2045,gen).body==pdf
+        draft=ok(a.api_extra_doc_draft,None,ask,"request").body["draft"]
+        assert draft["revision"]==gen2 and "Servus Martin," in draft["body"] and "16.06.2045" in draft["body"]
+        a.smtplib.SMTP=FailedSMTP
+        assert call(a.api_extra_doc_send,draft,ask,"request")[1]==502
+        assert current(ask)["status"]=="Noch nicht angefragt"
+        a.smtplib.SMTP=MockSMTP
+        ok(a.api_extra_doc_send,draft,ask,"request")
+        assert current(ask)["status"]=="Angefragt" and current(ask)["request_revision"]==gen2
+        assert list(sent[-1].iter_attachments())[0].get_payload(decode=True)==ok(a.api_overview_pdf,None,2045,gen2).body
+        ok(a.api_overview_revise,None,2045)
+        assert call(a.api_extra_doc_draft,None,ask,"request")[1]==409
+        assert ok(a.api_extra_doc_pdf,None,cash,"receipt").body.startswith(b"%PDF")
+        # Save demo PDFs to temp scratch only when explicitly testing visual output.
+        if os.environ.get("FFNDF_TEST_PDF_DIR"):
+            from pathlib import Path
+            out=Path(os.environ["FFNDF_TEST_PDF_DIR"])
+            (out/"main-sponsor-demo.pdf").write_bytes(pdf2)
+            (out/"overview-demo.pdf").write_bytes(pdf)
+    print("OK: 2.4.0 Hauptsponsor, Naturalvergütung, Barzahlung, Zahlungsbestätigung, QR, PDF-Archiv, Freigabe und unveränderter E-Mail-Anhang.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.3.9" and len(system["history"])==17
+    assert system["installed"]=="2.4.0" and len(system["history"])==18
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.4.0","released_at":"2026-12-29","history":[{"version":"2.4.0","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.4.1","released_at":"2026-12-29","history":[{"version":"2.4.1","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.4.0"
+    assert remote["update_available"] and remote["latest"]=="2.4.1"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.3.9"
+    assert offline["check_error"] and offline["installed"]=="2.4.0"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

@@ -116,7 +116,7 @@ Dienst und den Browserzugriff testen.
 
 ## GitHub-Updates
 
-Der Raspberry-Pi-Zweig ist `pi` im Repository `kaindlniklas-design/ffndf`.
+Der Raspberry-Pi-Zweig ist `main` im Repository `kaindlniklas-design/ffndf`.
 Unter Einstellungen → System & Updates wird der dort veröffentlichte Versionsstand
 geprüft, die Versionshistorie angezeigt und der Installationsbefehl bereitgestellt.
 Es werden keine Sponsor- oder Spenderdaten an GitHub gesendet.
@@ -149,3 +149,14 @@ gestartet, Mein Zuhause bleibt unberührt.
 - Rechnung erstellen (Bestätigung), Mailserver-annahme, Zahlungseingang und Werbeleistungen aktualisieren den Ablauf. „Bezahlt“ verlangt vollständigen Zahlungseingang; „Abgeschlossen“ zusätzlich alle vereinbarten Leistungen. Teilzahlungen bleiben Teilzahlungen. Beim Rückgängigmachen der Zahlung/Leistung wird der Status neu abgeleitet.
 - Versanddatum wird nur bei erfolgreicher SMTP-Annahme bzw. manuell bestätigtem Versand vermerkt. Alte interne Rechnungsnummern belegen nur die Erstellung, nicht den Versand. Frühere Nachfassen-Einträge bleiben als getrennte Markierung erhalten.
 - Statusbalken sind Filter; überfällige Beträge werden in der Liste und Aufgaben sichtbar. Bestätigte Sponsorings werden über alle fortgeschrittenen Statusstufen summiert.
+
+## 2.4.0 – Jahresübersicht und Sponsoring-Abwicklung
+
+- Unter Fest & Sponsoring Festdaten, Rückmeldefrist, Leistungen mit Beschreibungen und optionalen Bildern sowie Paketpreise und -namen pflegen. Die Gold-, Silber- und Bronze-Schlüssel bleiben intern stabil. Hauptsponsor-Zuschlag ist pro Jahr einstellbar. Speichern, PDF-Vorschau erzeugen, prüfen und freigeben. Die Freigabe sperrt die Daten; nur Admins können bewusst eine neue Revision beginnen. Alte freigegebene PDFs bleiben archiviert, neue Anfragen sind bis zur erneuten Freigabe gesperrt.
+- Beim Sponsor die Sponsoringanfrage mit freigegebenem PDF öffnen und vor dem Versand prüfen. Signatur aus den SMTP-Einstellungen (bei fehlender Signatur aus den lokal gespeicherten Organisationsdaten). Erfolgreiche SMTP-Annahme aktualisiert den Status und dokumentiert die Version.
+- Naturalvergütung getrennt vom tatsächlichen Geldbetrag erfassen; Gold-Paket wird vorausgewählt. Pro Jahr maximal ein Hauptsponsor, mit gesonderter Rechnungsposition und Werbeleistungen. Beim Wechsel vorhandener Sponsoringdaten tatsächliche Zahlungseingänge kontrollieren.
+- Status Bezahlt kann direkt den vollständigen offenen Geldbetrag erfassen. Bei Barzahlung wird eine Aufgabe für die Zahlungsbestätigung angelegt. Zahlungsbestätigung vor Versand prüfen und versenden oder manuell als erledigt markieren.
+- SEPA-QR auf Rechnungen für den offenen Geldbetrag; tatsächliche Kontodaten und Scan in der Bank-App prüfen. Bei vollständig beglichenen Rechnungen kein Zahlungs-QR.
+- Unter Einstellungen Rechnungen des ausgewählten Jahres als ZIP exportieren. Archivierte PDFs bleiben unverändert; ältere Rechnungen ohne gespeichertes PDF werden aus aktuellen Daten rekonstruiert und gesondert gekennzeichnet. Die ZIP-Datei selbst auf dem Feuerwehr-NAS speichern.
+- App-Logo wird aus der lokal gespeicherten Rechnungsvorlage geladen und führt zur Übersicht.
+- Datenbankmigration ergänzt neue Felder und Tabellen; vorhandene Sponsoren, Zahlungen und Dokumente bleiben erhalten.

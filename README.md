@@ -173,3 +173,9 @@ Sponsoringübersicht: automatische Darstellung im Stil der Originalvorlage oder 
 - Einsatzentwürfe zeigen keine Sparkassen-Bankdaten. Die Freigabe verlangt die separate, prüfziffergültige Raiffeisen-IBAN und BIC; QR und Zahlungsblock verwenden dieses Konto. Bereits freigegebene PDFs bleiben unverändert.
 - Einsatzrechnungen und Zahlungs-/Spendenbestätigungen verwenden dieselben gespeicherten Logo-/Unterschriftbilder und Briefkopfangaben wie Sponsoringrechnungen. Empfangsbestätigungen werden nur für tatsächlich erfasste Eingänge erstellt und enthalten keinen Zahlungs-QR.
 - ‚Raiffeisen für übrigen Zahlungsverkehr‘ ist die Konto-Vorgabe; eine eigenständige Ausgabenbuchhaltung ist nicht enthalten.
+
+## 2.5.2 – Mobile Darstellung und Eingabeprüfung
+
+- Mengenprüfung für Einsatzpositionen korrigiert (ganze Mengen, Dezimalmengen bei Verbrauchsmaterial).
+- Dreizeilige mobile Navigation, zentrierte Buttontexte ohne Umbruch, Dialoge ohne horizontales Verschieben.
+- Zahlungs-QR mit ursprünglichem Geldbetrag auch bei bezahlten Rechnungen; archivierte PDFs bleiben unverändert.

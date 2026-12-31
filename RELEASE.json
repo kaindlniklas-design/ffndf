@@ -1,7 +1,16 @@
 {
-  "version": "2.5.1",
+  "version": "2.5.2",
   "released_at": "2026-12-31",
   "history": [
+    {
+      "version": "2.5.2",
+      "date": "2026-12-31",
+      "changes": [
+        "Einsatzverrechnung: korrekte Mengenprüfung für ganze Mengen ab 1 und Verbrauchsmaterial ab 0,001; passende Zahlentastatur und Eingabegrenzen.",
+        "Mobile Navigation in drei festen Zeilen; einzeilige, horizontal und vertikal zentrierte Buttons. Dialoge und Eingabefelder bleiben innerhalb der Bildschirmbreite; vertikales Scrollen und bewusstes Zoomen bleiben möglich.",
+        "Zahlungs-QR auf neu erzeugten Rechnungen unabhängig vom Zahlungseingang mit ursprünglichem Geldbetrag und richtigem Bankkonto; bereits archivierte PDFs bleiben unverändert. Keine QR-Codes auf Bestätigungen oder bei 0 € Zahlungsbetrag."
+      ]
+    },
     {
       "version": "2.5.1",
       "date": "2026-12-31",

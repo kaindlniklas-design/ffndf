@@ -462,7 +462,8 @@ with tempfile.TemporaryDirectory() as tmp:
         org.update(iban=synthetic,bic="")
         row=current(main)
         assert a.epc_payload(row,org,layout).splitlines()[7]=="EUR500.00"
-        assert a.epc_payload(dict(row,received_amount=500),org,layout) is None
+        assert a.epc_payload(dict(row,received_amount=500),org,layout).splitlines()[7]=="EUR500.00"
+        assert a.epc_payload(dict(row,received_amount=100),org,layout).splitlines()[7]=="EUR500.00"
         assert a.epc_payload(current(nat),org,layout) is None
         ok(a.api_invoice_number,None,main)
         row=current(main)
@@ -509,6 +510,8 @@ with tempfile.TemporaryDirectory() as tmp:
     def amount(code,minutes=60,**kwargs):
         return a.Decimal(a.tariff_line(items[code],dict(minutes=minutes,**kwargs))["amount"])
     assert [amount("1.01",m) for m in (1,60,61,90,91)]==list(map(a.Decimal,("34.40","34.40","51.60","51.60","68.80")))
+    assert amount("1.01",60,quantity=10)==a.Decimal("344.00")
+    assert amount("D.1",quantity="0.125",manual_rate="10",note="Beleg")==a.Decimal("1.25")
     assert amount("2.04",240)==a.Decimal("519.20")
     assert amount("2.04",241)==amount("2.04",720)==a.Decimal("649.00")
     assert amount("2.04",721)==a.Decimal("778.80")
@@ -551,6 +554,7 @@ with tempfile.TemporaryDirectory() as tmp:
             ps,pbank,pletter,ref=a.incident_payment_context(incident,payload,org,layout)
         qr_payload=a.epc_payload(ps,pbank,pletter)
         assert qr_payload.splitlines()[6]==raika and qr_payload.splitlines()[7]=="EUR297.90" and qr_payload.splitlines()[-1]==ref
+        assert a.epc_payload(dict(ps,received_amount=ps["amount"]),pbank,pletter)==qr_payload
         assert a.epc_payload(row,org,layout).splitlines()[6]==synthetic
         ok(a.api_settings_put,{"settings":dict(org,raika_bank="Geänderte Musterbank")})
         assert ok(a.api_incident_pdf,None,iid).body==frozen
@@ -591,19 +595,19 @@ with tempfile.TemporaryDirectory() as tmp:
     print("OK: 2.5.0 Einsatzverrechnung, Tarifberechnung, Freigabe, unveränderliches PDF, Zahlung, Archiv und eigener PDF-Upload.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.5.1" and len(system["history"])==20
+    assert system["installed"]=="2.5.2" and len(system["history"])==21
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.5.2","released_at":"2026-12-29","history":[{"version":"2.5.2","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.5.3","released_at":"2026-12-31","history":[{"version":"2.5.3","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.5.2"
+    assert remote["update_available"] and remote["latest"]=="2.5.3"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.5.1"
+    assert offline["check_error"] and offline["installed"]=="2.5.2"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

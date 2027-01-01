@@ -1,7 +1,17 @@
 {
-  "version": "2.5.3",
-  "released_at": "2026-12-31",
+  "version": "2.6.0",
+  "released_at": "2027-01-01",
   "history": [
+    {
+      "version": "2.6.0",
+      "date": "2027-01-01",
+      "changes": [
+        "Jahresbezogener Sponsoring-Zeitplan: Start, Anfragen, Rückmeldefrist, Erinnerungen, Zahlungsschluss, Fest und Abschluss; eigene Termine für Bestellung, Druck, Start und Ende von Werbeleistungen; Jahresübernahme.",
+        "Fällige personalisierte E-Mails einzeln prüfen und gesammelt versenden; Dankesmail mit Rechnung und vorhandenem Logo; Logo-Bestätigung und priorisierte Rechnungserstellung je Sponsor.",
+        "Nach Zahlungsschluss Ausschluss unbezahlter oder verspätet bezahlter Sponsoren von offenen Werbeleistungen mit manueller Ausnahme; Forderungen und bereits erledigte Leistungen bleiben erhalten.",
+        "Neue Sponsoren standardmäßig per Du mit Vorname; bestehende Anreden bleiben erhalten und können gesammelt auf Du umgestellt werden. Offener Geldbetrag und Naturalvergütung auf Sponsoringrechnungen ausgeblendet."
+      ]
+    },
     {
       "version": "2.5.3",
       "date": "2026-12-31",

@@ -604,21 +604,53 @@ with tempfile.TemporaryDirectory() as tmp:
                 fest=a.fest_config(conn,2026);fest.update(start_date="2026-08-01",sponsor_deadline="2026-06-19")
             (out/"overview-2026-demo.pdf").write_bytes(a.overview_pdf(2026,fest,org,layout))
     print("OK: 2.5.0 Einsatzverrechnung, Tarifberechnung, Freigabe, unveränderliches PDF, Zahlung, Archiv und eigener PDF-Upload.")
+    # 2.6.0: independent calendar, cutoff, priority, exception and reminder guards.
+    plan_year=2048
+    today=a.date.today()
+    past=(today-a.timedelta(days=1)).isoformat()
+    future=(today+a.timedelta(days=5)).isoformat()
+    req.args=Args(year=str(plan_year))
+    plan={"start":"","request":"","cutoff":past,"close":"","reminder1":14,"reminder2":7,"events":[{"title":"Festflyer","date":future,"benefit":"Festflyer","kind":"Druck","done":False}]}
+    assert ok(a.api_sponsor_plan_put,{"plan":plan},plan_year).body["plan"]["cutoff"]==past
+    assert call(a.api_sponsor_plan_put,{"plan":dict(plan,reminder1=1)},plan_year)[1]==400
+    assert ok(a.api_sponsor_plan_get,None,plan_year).body["plan"]["events"][0]["title"]=="Festflyer"
+    sp=ok(a.api_sponsor_create,{"year":plan_year,"company":"Plan Test","contact":"Test Martin","first_name":"Martin","email":"plan@example.invalid","package":"Gold","early_invoice":True,"payment_note":"Intern","logo_confirmed":False}).body["id"]
+    row=ok(a.api_sponsors).body["sponsors"][0]
+    assert row["early_invoice"] and row["plan_excluded"] and row["salutation_mode"]=="du" and a.invoice_greeting(row)=="Hallo Martin,"
+    assert call(a.api_benefit_completion,{"year":plan_year,"benefit":"Festflyer","completed":True},sp)[1]==409
+    with a.db_connect() as conn:conn.execute("UPDATE sponsors SET payment_exception=1 WHERE id=?",(sp,))
+    assert not ok(a.api_sponsors).body["sponsors"][0]["plan_excluded"]
+    ok(a.api_benefit_completion,{"year":plan_year,"benefit":"Festflyer","completed":True},sp)
+    with a.db_connect() as conn:
+        conn.execute("UPDATE sponsors SET payment_exception=0,invoice_sent_at='2027-01-01',status='Rechnung versendet' WHERE id=?",(sp,))
+    ok(a.api_sponsor_plan_put,{"plan":dict(plan,cutoff=future)},plan_year)
+    reminder=ok(a.api_extra_doc_draft,None,sp,"reminder1").body["draft"]
+    assert "Servus Martin," in reminder["body"] and "300,00" in reminder["body"] and reminder["filename"]==""
+    if a.invoice_pdf_available():
+        # SMTP is still mocked from the existing transport tests.
+        ok(a.api_extra_doc_send,reminder,sp,"reminder1")
+        assert call(a.api_extra_doc_send,reminder,sp,"reminder1")[1] in (400,409)
+        assert not list(sent[-1].iter_attachments())
+    assert ok(a.api_rollover,{"from_year":plan_year,"to_year":2049}).body["count"]==1
+    req.args=Args(year="2049")
+    copied=ok(a.api_sponsors).body["sponsors"][0]
+    assert copied["early_invoice"] and copied["first_name"]=="Martin" and not copied["payment_exception"] and not copied["logo_confirmed"]
+    print("OK: 2.6.0 Zeitplan, Zahlungsschluss, Ausnahme, personalisierte Erinnerung, Doppelversandschutz, Jahresübernahme.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.5.3" and len(system["history"])==22
+    assert system["installed"]=="2.6.0" and len(system["history"])==23
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.5.4","released_at":"2026-12-31","history":[{"version":"2.5.4","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.6.1","released_at":"2027-01-01","history":[{"version":"2.6.1","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.5.4"
+    assert remote["update_available"] and remote["latest"]=="2.6.1"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.5.3"
+    assert offline["check_error"] and offline["installed"]=="2.6.0"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

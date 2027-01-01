@@ -185,3 +185,9 @@ Sponsoringübersicht: automatische Darstellung im Stil der Originalvorlage oder 
 - A4-Vorschau für gespeicherte kostenpflichtige Entwürfe und freigegebene Einsatzrechnungen.
 - Einklappbare Tarifpositionen, Entwurfskachel mit Betrag und Anzahl, umrandete Navigation.
 - Updateprüfung mit Cache-Buster.
+
+## 2.6.0 – Sponsoring-Zeitplan
+
+- Jahresplanung in Fest & Sponsoring; Terminlisten, Zahlungsstichtag und Aufgaben.
+- Versandlisten zum Prüfen und manuellen Sammelversand, Dank mit Rechnung und Logo.
+- Zahlungsausnahmen, frühzeitige Abrechnung, Logo-Bestätigung; neue Kontakte per Du.

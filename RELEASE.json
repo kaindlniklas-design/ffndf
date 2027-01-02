@@ -1,7 +1,16 @@
 {
-  "version": "2.7.2",
+  "version": "2.7.3",
   "released_at": "2027-01-02",
   "history": [
+    {
+      "version": "2.7.3",
+      "date": "2027-01-02",
+      "changes": [
+        "Kommandant und Kassier erhalten einen reinen Lesezugang: Jahresvergleich mit Diagramm sowie Sponsorenliste mit Paket, vereinbartem Betrag und tatsächlichem Zahlungseingang.",
+        "Keine Rechnungen, PDF-/CSV-Exporte, Kontakt- oder Bankdaten, Einsatzverrechnung, Bearbeitungs- und Systemfunktionen für diese Rollen. Zugriff auch serverseitig gesperrt.",
+        "Eigene Passwortänderung weiterhin möglich; bestehende Konten dieser Rollen werden automatisch eingeschränkt. Administrator und normale Mitglieder behalten ihre bisherigen Rechte."
+      ]
+    },
     {
       "version": "2.7.2",
       "date": "2027-01-02",

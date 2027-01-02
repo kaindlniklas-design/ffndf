@@ -49,7 +49,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert a.current_user()["role"]=="commander"
     assert call(a.api_members_list)[1]==403 and call(a.api_members_create,treasurer)[1]==403
     assert call(a.api_members_update,treasurer,cash_id)[1]==403
-    assert ok(a.api_dashboard).body["sponsors"]==0
+    assert call(a.api_dashboard)[1]==403
+    assert ok(a.api_readonly_years).body["years"]
     req.cookies=admin_cookie
     ok(a.api_members_update,dict(commander,password="",active=False),cmd_id)
     req.cookies=cmd_cookie
@@ -62,6 +63,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ok(a.api_change_password,dict(current_password="Reset-Commander-123",new_password="New-Commander-123"))
     req.cookies=ok(a.api_login,dict(email=treasurer["email"],password=treasurer["password"])).cookies
     assert a.current_user()["role"]=="treasurer"
+    treasurer_cookie=req.cookies
     req.cookies=admin_cookie
     print("OK: Mitglieder, Rollen, Sperre, Passwort-Reset, bestehende Sitzungen, Adminschutz.")
     assert call(a.api_login,{'email':'test@example.invalid','password':'wrong'})[1]==401
@@ -690,21 +692,58 @@ with tempfile.TemporaryDirectory() as tmp:
     assert byyear[2018]["data_status"]=="available" and byyear[2018]["sponsoring_open"]==20
     assert ok(a.api_historical_overview,None,2023).body==b'%PDF-test'
     assert call(a.api_historical_overview,None,2024)[1]==404
+    # 2.7.3: restricted viewers can only retrieve explicitly projected financial data.
+    with a.db_connect() as conn:
+        conn.execute("INSERT INTO sponsors(year,company,package,amount,received_amount,status,natural_value,natural,email,notes) VALUES(2023,'Viewer Test','Bronze',125,100,'Bezahlt',25,1,'private@example.invalid','PRIVATE NOTE')")
+        conn.execute("INSERT INTO sponsors(year,company,package,amount,received_amount,status) VALUES(2023,'Prospect','Bronze',125,0,'Noch nicht angefragt')")
+    import ast,re
+    for email,password in [(commander["email"],"New-Commander-123"),(treasurer["email"],treasurer["password"])]:
+        req.cookies=ok(a.api_login,dict(email=email,password=password)).cookies
+        req.args=Args(year="2023")
+        limited=ok(a.api_readonly_sponsors).body["sponsors"]
+        row=next(r for r in limited if r["company"]=="Viewer Test")
+        assert set(row)=={"company","package","amount","received","natural_value"}
+        assert row["package"]=="Festflyer" and row["amount"]==100 and row["received"]==100 and row["natural_value"]==25
+        assert not any(r["company"]=="Prospect" for r in limited)
+        y=next(r for r in ok(a.api_readonly_years).body["years"] if r["year"]==2023)
+        assert set(y)=={"year","has_sponsoring_data","no_fest","event_note","sponsoring","donations","sponsoring_pledged","sponsoring_open","natural_value","sponsors"}
+        # Every registered protected API handler and request path not explicitly approved is denied.
+        approved={"api_readonly_years","api_readonly_sponsors","api_change_password","api_me","api_logout"}
+        for n in ast.parse(open(a.__file__).read()).body:
+            if not isinstance(n,ast.FunctionDef):continue
+            for dec in n.decorator_list:
+                if not isinstance(dec,ast.Call) or not isinstance(dec.func,ast.Attribute) or not dec.args:continue
+                if dec.func.attr not in ("get","post","put","delete"):continue
+                path=ast.literal_eval(dec.args[0])
+                if not path.startswith("/api/") or n.name in approved:continue
+                req.path=re.sub(r"<int:[^>]+>","1",path)
+                req.path=re.sub(r"<[^>]+>","test",req.path)
+                req.method=dec.func.attr.upper()
+                assert a.require_json()[1]==403,(n.name,req.path,req.method)
+                if any(isinstance(d,ast.Name) and d.id=="require_user" for d in n.decorator_list):
+                    assert call(getattr(a,n.name),None,*([1]*len(n.args.args)))[1]==403,n.name
+        req.path="/api/readonly/sponsors";req.method="GET"
+        assert a.require_json() is None
+        req.path="/api/me";assert a.require_json() is None
+    req.cookies=admin_cookie
+    assert ok(a.api_sponsors).body["sponsors"]
+    assert ok(a.api_reports_years).body["years"]
+    print("OK: Kommandant/Kassier: sichere Positivliste aller API-Routen, minimierte Lesedaten, historische Paketnamen, keine Bearbeitung.")
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.7.2" and len(system["history"])==26
+    assert system["installed"]=="2.7.3" and len(system["history"])==27
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.7.3","released_at":"2027-01-01","history":[{"version":"2.7.3","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.7.4","released_at":"2027-01-01","history":[{"version":"2.7.4","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.7.3"
+    assert remote["update_available"] and remote["latest"]=="2.7.4"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.7.2"
+    assert offline["check_error"] and offline["installed"]=="2.7.3"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

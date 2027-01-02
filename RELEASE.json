@@ -1,7 +1,16 @@
 {
-  "version": "2.6.0",
-  "released_at": "2027-01-01",
+  "version": "2.7.0",
+  "released_at": "2027-01-02",
   "history": [
+    {
+      "version": "2.7.0",
+      "date": "2027-01-02",
+      "changes": [
+        "Mehrjähriger Finanzvergleich mit gestapelten Balkendiagrammen für Sponsoring, Geldspenden und Einsatzverrechnung sowie Jahresdetails und Vorjahresvergleich.",
+        "Historische Sponsoringangebote 2023–2025 mit damaligen Werbeleistungen und Preisen; private Original-PDFs im Jahresarchiv abrufbar.",
+        "Auswertung aus den vorhandenen Datenbankeinträgen: Naturalvergütungen und offene Beträge getrennt, nie als Geldeingang."
+      ]
+    },
     {
       "version": "2.6.0",
       "date": "2027-01-01",

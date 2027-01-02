@@ -1,7 +1,16 @@
 {
-  "version": "2.7.0",
+  "version": "2.7.1",
   "released_at": "2027-01-02",
   "history": [
+    {
+      "version": "2.7.1",
+      "date": "2027-01-02",
+      "changes": [
+        "Jahresvergleich ab 2016: auch fehlende Jahre sichtbar; 2020 und 2021 mit Hinweis „Kein Fest – Corona“, 2018 bis zur Datenerfassung als „Keine Daten verfügbar“.",
+        "Alle Jahre standardmäßig sichtbar, zusätzlicher Zehnjahreszeitraum und Filter Sponsoring & Spenden ohne Einsatzverrechnung. Vorjahresvergleich nur bei vorhandenen vergleichbaren Daten.",
+        "Sponsoring- und Spendendaten bleiben lokal in der Datenbank. Keine Überschreibung der importierten Altjahre oder tatsächlicher Zahlungen."
+      ]
+    },
     {
       "version": "2.7.0",
       "date": "2027-01-02",

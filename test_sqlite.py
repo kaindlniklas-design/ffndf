@@ -647,23 +647,33 @@ with tempfile.TemporaryDirectory() as tmp:
     historic=next(r for r in multi if r["year"]==2023)
     assert historic["total"]==250 and historic["natural_value"]==100 and historic["historical_pdf"] and historic["open"]==0,historic
     assert next(r for r in multi if r["year"]==2024)["has_data"] is False
+    assert set(range(2016,2027)) <= set(ok(a.api_years).body["years"])
+    byyear={r["year"]:r for r in multi}
+    assert byyear[2018]["data_status"]=="missing" and not byyear[2018]["has_sponsoring_data"]
+    assert all(byyear[y]["no_fest"] and byyear[y]["data_status"]=="no_fest" for y in (2020,2021))
+    with a.db_connect() as conn:
+        conn.execute("INSERT INTO donations(year,donor,amount,received_amount,received) VALUES(2020,'Corona-Spende',40,40,1)")
+        conn.execute("INSERT INTO sponsors(year,company,amount,received_amount,status) VALUES(2018,'Später importiert',100,80,'Zugesagt')")
+    byyear={r["year"]:r for r in ok(a.api_reports_years).body["years"]}
+    assert byyear[2020]["no_fest"] and byyear[2020]["total"]==40 and byyear[2020]["has_sponsoring_data"]
+    assert byyear[2018]["data_status"]=="available" and byyear[2018]["sponsoring_open"]==20
     assert ok(a.api_historical_overview,None,2023).body==b'%PDF-test'
     assert call(a.api_historical_overview,None,2024)[1]==404
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.7.0" and len(system["history"])==24
+    assert system["installed"]=="2.7.1" and len(system["history"])==25
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.7.1","released_at":"2027-01-01","history":[{"version":"2.7.1","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.7.2","released_at":"2027-01-01","history":[{"version":"2.7.2","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.7.1"
+    assert remote["update_available"] and remote["latest"]=="2.7.2"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.7.0"
+    assert offline["check_error"] and offline["installed"]=="2.7.1"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

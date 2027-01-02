@@ -191,3 +191,10 @@ Sponsoringübersicht: automatische Darstellung im Stil der Originalvorlage oder 
 - Jahresplanung in Fest & Sponsoring; Terminlisten, Zahlungsstichtag und Aufgaben.
 - Versandlisten zum Prüfen und manuellen Sammelversand, Dank mit Rechnung und Logo.
 - Zahlungsausnahmen, frühzeitige Abrechnung, Logo-Bestätigung; neue Kontakte per Du.
+
+
+### Jahresvergleich und historisches Sponsoringarchiv (ab 2.7.0)
+
+Unter **Auswertung → Jahresvergleich** stehen die tatsächlichen Geldeingänge nach Bezugsjahr in einem gestapelten Balkendiagramm. Zeitraum wählen und Jahresdetails aufklappen. Offene Forderungen und Naturalvergütungen werden getrennt ausgewiesen. Die Daten stammen unmittelbar aus der lokalen Datenbank; es gibt keine vorgegebenen historischen Finanzwerte.
+
+Unter **Fest & Sponsoring** sind für 2023, 2024 und 2025 die damaligen Angebote mit Preisen, Leistungen und Festdatum hinterlegt. Bestehende gespeicherte Jahresvorlagen werden nicht überschrieben. Historische Original-PDFs bleiben im lokalen, authentifizierungspflichtigen Archiv und werden nicht für den automatischen E-Mail-Versand freigegeben. Private Daten und Originaldateien gehören nicht in dieses öffentliche Repository.

@@ -636,21 +636,34 @@ with tempfile.TemporaryDirectory() as tmp:
     copied=ok(a.api_sponsors).body["sponsors"][0]
     assert copied["early_invoice"] and copied["first_name"]=="Martin" and not copied["payment_exception"] and not copied["logo_confirmed"]
     print("OK: 2.6.0 Zeitplan, Zahlungsschluss, Ausnahme, personalisierte Erinnerung, Doppelversandschutz, Jahresübernahme.")
+    # Multi-year comparison validates separate sources and ignores incident drafts.
+    with a.db_connect() as conn:
+        conn.execute("INSERT INTO sponsors(year,company,amount,received_amount,status,natural_value,natural) VALUES(2023,'Historisch',300,200,'Bezahlt',100,1)")
+        conn.execute("INSERT INTO donations(year,donor,amount,received_amount,received) VALUES(2023,'Test',50,50,1)")
+        conn.execute("INSERT INTO donations(year,donor,amount,received_amount,cancelled) VALUES(2023,'Storno',50,50,1)")
+        conn.execute("INSERT INTO historical_overviews(year,pdf) VALUES(2023,?)",(b'%PDF-test',))
+        assert a.fest_config(conn,2023)["packages"]["Bronze"]["label"]=="Festflyer"
+    multi=ok(a.api_reports_years).body["years"]
+    historic=next(r for r in multi if r["year"]==2023)
+    assert historic["total"]==250 and historic["natural_value"]==100 and historic["historical_pdf"] and historic["open"]==0,historic
+    assert next(r for r in multi if r["year"]==2024)["has_data"] is False
+    assert ok(a.api_historical_overview,None,2023).body==b'%PDF-test'
+    assert call(a.api_historical_overview,None,2024)[1]==404
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.6.0" and len(system["history"])==23
+    assert system["installed"]=="2.7.0" and len(system["history"])==24
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.6.1","released_at":"2027-01-01","history":[{"version":"2.6.1","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.7.1","released_at":"2027-01-01","history":[{"version":"2.7.1","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.6.1"
+    assert remote["update_available"] and remote["latest"]=="2.7.1"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.6.0"
+    assert offline["check_error"] and offline["installed"]=="2.7.0"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")

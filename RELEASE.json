@@ -1,7 +1,16 @@
 {
-  "version": "2.7.1",
+  "version": "2.7.2",
   "released_at": "2027-01-02",
   "history": [
+    {
+      "version": "2.7.2",
+      "date": "2027-01-02",
+      "changes": [
+        "Mitgliederverwaltung für Administratoren: eigene Zugänge für Kommandant, Kassier und weitere Mitglieder, Rollen zuweisen, Konten bearbeiten, deaktivieren und reaktivieren.",
+        "Keine bisherige Zwei-Benutzer-Grenze mehr; Ersteinrichtung weiterhin mit Einrichtungscode, zusätzliche Konten nur durch Administrator. Bestehende Benutzer bleiben erhalten.",
+        "Eigene Passwörter, optionales Zurücksetzen durch Administrator und Beendigung bestehender Sitzungen bei Sperre, Rollen-/E-Mail-Wechsel oder Passwort-Reset."
+      ]
+    },
     {
       "version": "2.7.1",
       "date": "2027-01-02",

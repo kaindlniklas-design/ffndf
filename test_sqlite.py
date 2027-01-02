@@ -33,6 +33,37 @@ with tempfile.TemporaryDirectory() as tmp:
     reg=ok(a.api_register,{'registration_code':os.environ['REGISTRATION_CODE'],'display_name':'Test','email':'test@example.invalid','password':'Strong-Password-Test'})
     req.cookies=reg.cookies
     assert a.current_user()['role']=='admin'
+    admin_cookie=req.cookies
+    commander=dict(display_name="Kommandant Test",email="cmd@example.invalid",role="commander",password="Test-Commander-123",active=True)
+    treasurer=dict(display_name="Kassier Test",email="cash@example.invalid",role="treasurer",password="Test-Treasurer-123",active=True)
+    cmd_id=ok(a.api_members_create,commander).body["id"]
+    cash_id=ok(a.api_members_create,treasurer).body["id"]
+    assert len(ok(a.api_members_list).body["members"])==3
+    assert all("password_hash" not in m for m in ok(a.api_members_list).body["members"])
+    assert call(a.api_members_create,commander)[1]==409
+    assert call(a.api_members_create,dict(commander,email="new@example.invalid",role="admin"))[1]==400
+    assert call(a.api_register,dict(commander,registration_code=os.environ["REGISTRATION_CODE"]))[1]==403
+    assert call(a.api_members_update,commander,a.current_user()["id"])[1]==403
+    req.cookies=ok(a.api_login,dict(email=commander["email"],password=commander["password"])).cookies
+    cmd_cookie=req.cookies
+    assert a.current_user()["role"]=="commander"
+    assert call(a.api_members_list)[1]==403 and call(a.api_members_create,treasurer)[1]==403
+    assert call(a.api_members_update,treasurer,cash_id)[1]==403
+    assert ok(a.api_dashboard).body["sponsors"]==0
+    req.cookies=admin_cookie
+    ok(a.api_members_update,dict(commander,password="",active=False),cmd_id)
+    req.cookies=cmd_cookie
+    assert a.current_user() is None
+    assert call(a.api_login,dict(email=commander["email"],password=commander["password"]))[1]==401
+    req.cookies=admin_cookie
+    ok(a.api_members_update,dict(commander,password="Reset-Commander-123",active=True),cmd_id)
+    req.cookies=ok(a.api_login,dict(email=commander["email"],password="Reset-Commander-123")).cookies
+    assert a.current_user()["role"]=="commander"
+    ok(a.api_change_password,dict(current_password="Reset-Commander-123",new_password="New-Commander-123"))
+    req.cookies=ok(a.api_login,dict(email=treasurer["email"],password=treasurer["password"])).cookies
+    assert a.current_user()["role"]=="treasurer"
+    req.cookies=admin_cookie
+    print("OK: Mitglieder, Rollen, Sperre, Passwort-Reset, bestehende Sitzungen, Adminschutz.")
     assert call(a.api_login,{'email':'test@example.invalid','password':'wrong'})[1]==401
     req.cookies=ok(a.api_login,{'email':'test@example.invalid','password':'Strong-Password-Test'}).cookies
     year=2027;req.args=Args(year=str(year))
@@ -661,19 +692,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert call(a.api_historical_overview,None,2024)[1]==404
     req.args=Args()
     system=ok(a.api_system).body
-    assert system["installed"]=="2.7.1" and len(system["history"])==25
+    assert system["installed"]=="2.7.2" and len(system["history"])==26
     req.args=Args(check="1")
     class MockRelease:
         def __enter__(self): return self
         def __exit__(self,*args): pass
-        def read(self,n): return b'{"version":"2.7.2","released_at":"2027-01-01","history":[{"version":"2.7.2","date":"2026-12-29","changes":["Test"]}]}'
+        def read(self,n): return b'{"version":"2.7.3","released_at":"2027-01-01","history":[{"version":"2.7.3","date":"2026-12-29","changes":["Test"]}]}'
     a.urllib.request.urlopen=lambda *args,**kwargs:MockRelease()
     remote=ok(a.api_system).body
-    assert remote["update_available"] and remote["latest"]=="2.7.2"
+    assert remote["update_available"] and remote["latest"]=="2.7.3"
     def unavailable(*args,**kwargs): raise OSError("offline")
     a.urllib.request.urlopen=unavailable
     offline=ok(a.api_system).body
-    assert offline["check_error"] and offline["installed"]=="2.7.1"
+    assert offline["check_error"] and offline["installed"]=="2.7.2"
     print("OK: Logo-Status, Upload, sichere Downloads, Jahresübernahme/Deduplizierung, Sicherung und atomare Werbeleistungs-Checkliste.")
     print("OK: Migration Altbestand; Jahresvorlagen, Eingabeprüfung, Jahreswechsel, unabhängige Paketpreise und Leistungen, individuelle Vereinbarungen und Jahresübernahme.")
     print("OK: Installierte Version, Versionshistorie, verfügbare Version und Offline-Fallback.")
